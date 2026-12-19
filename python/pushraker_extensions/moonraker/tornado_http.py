@@ -1,0 +1,307 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-PackageHomePage: https://github.com/noon92/pushraker
+# SPDX-FileCopyrightText: Copyright (c) 2026 @noon92
+
+"""The few parts of aiohttp the Moonraker client uses (a session's GET,
+POST and websocket, timeouts, form data, message types), on Tornado.
+
+On a printer pushraker runs inside Moonraker, whose Python always has
+Tornado (Moonraker is built on it) but often not aiohttp (the Creality Hi's
+hasn't): client.py and shim.py then import this in aiohttp's place, and
+their code stays the same. Standalone uses aiohttp itself.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import enum
+import json as jsonlib
+import secrets
+from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
+
+from tornado import httpclient, httputil, websocket
+
+
+class WSMsgType(enum.Enum):
+    TEXT = 1
+    CLOSED = 8
+    ERROR = 258
+
+
+class ClientTimeout:
+    def __init__(self, total: Optional[float] = None,
+                 sock_read: Optional[float] = None, **_kw: Any) -> None:
+        self.total = total
+        self.sock_read = sock_read
+
+
+class FormData:
+    """multipart/form-data, as /server/files/upload takes it."""
+
+    def __init__(self) -> None:
+        self._fields: List[Tuple[str, Any, Optional[str], str]] = []
+
+    def add_field(self, name: str, value: Any, filename: Optional[str] = None,
+                  content_type: str = "text/plain") -> None:
+        self._fields.append((name, value, filename, content_type))
+
+    def encode(self) -> Tuple[bytes, str]:
+        boundary = "pushraker" + secrets.token_hex(12)
+        out = b""
+        for name, value, filename, ctype in self._fields:
+            disp = f'form-data; name="{name}"'
+            if filename is not None:
+                disp += f'; filename="{filename}"'
+            body = value if isinstance(value, bytes) else str(value).encode()
+            out += (f"--{boundary}\r\nContent-Disposition: {disp}\r\n"
+                    f"Content-Type: {ctype}\r\n\r\n").encode() + body + b"\r\n"
+        out += f"--{boundary}--\r\n".encode()
+        return out, f"multipart/form-data; boundary={boundary}"
+
+
+class _Content:
+    """The body as it arrives: never held whole (a log or G-code file can
+    be tens of MB, and on a printer that memory is Moonraker's)."""
+
+    def __init__(self, resp: "ClientResponse") -> None:
+        self._resp = resp
+
+    async def iter_chunked(self, n: int) -> AsyncIterator[bytes]:
+        async for chunk in self._resp._chunks():
+            for i in range(0, len(chunk), n):
+                yield chunk[i:i + n]
+
+
+class ClientResponse:
+    def __init__(self, code: int, headers: Any,
+                 queue: "asyncio.Queue[Optional[bytes]]",
+                 task: "asyncio.Future[Any]") -> None:
+        self.status = code
+        self.headers = headers
+        self._q = queue
+        self._task = task
+        self._ended = False
+        self.content = _Content(self)
+
+    async def _chunks(self) -> AsyncIterator[bytes]:
+        while not self._ended:
+            chunk = await self._q.get()
+            if chunk is None:
+                self._ended = True
+                r = self._task.result()
+                if r.code == 599:
+                    # Cut off partway
+                    raise ClientConnectionError(str(r.error or "no answer"))
+                return
+            yield chunk
+
+    async def read(self) -> bytes:
+        return b"".join([c async for c in self._chunks()])
+
+    async def text(self) -> str:
+        return (await self.read()).decode("utf-8", "replace")
+
+    async def json(self, content_type: Any = None) -> Any:
+        text = (await self.read()).decode("utf-8", "replace").strip()
+        return jsonlib.loads(text) if text else None
+
+
+class _Request:
+    """`async with session.get(...) as r`: the request runs on entering,
+    which returns once the headers are in; the body streams after."""
+
+    def __init__(self, method: str, url: str, headers: Optional[Dict] = None,
+                 json: Any = None, data: Any = None,
+                 timeout: Optional[ClientTimeout] = None,
+                 params: Optional[Dict] = None) -> None:
+        self.method = method.upper()
+        self.url = url
+        if params:
+            from urllib.parse import urlencode
+            self.url += ("&" if "?" in url else "?") + urlencode(params)
+        self.headers = dict(headers or {})
+        self.body: Optional[bytes] = None
+        if json is not None:
+            self.body = jsonlib.dumps(json).encode()
+            self.headers.setdefault("Content-Type", "application/json")
+        elif isinstance(data, FormData):
+            self.body, ctype = data.encode()
+            self.headers["Content-Type"] = ctype
+        elif data is not None:
+            self.body = data if isinstance(data, bytes) else str(data).encode()
+        t = timeout.total if timeout else None
+        self.timeout = float(t) if t else 3600.
+        self._open = True
+
+    async def __aenter__(self) -> ClientResponse:
+        body = self.body
+        if body is None and self.method in ("POST", "PUT", "PATCH"):
+            body = b""
+        loop = asyncio.get_event_loop()
+        q: "asyncio.Queue[Optional[bytes]]" = asyncio.Queue()
+        got_headers = loop.create_future()
+        state: Dict[str, Any] = {"code": 0,
+                                 "headers": httputil.HTTPHeaders()}
+
+        def on_header(line: str) -> None:
+            if line.startswith("HTTP/"):
+                state["code"] = httputil.parse_response_start_line(
+                    line.strip()).code
+                state["headers"] = httputil.HTTPHeaders()
+            elif line.strip() == "":
+                if not got_headers.done():
+                    got_headers.set_result(True)
+            else:
+                state["headers"].parse_line(line)
+
+        def on_chunk(chunk: bytes) -> None:
+            # Left the `with` early (too big, an error): the transfer
+            # stopped, not read to its end and dropped (on a printer that
+            # was Moonraker sending itself a whole G-code file)
+            if not self._open:
+                raise _Left()
+            q.put_nowait(chunk)
+
+        req = httpclient.HTTPRequest(
+            self.url, method=self.method, headers=self.headers, body=body,
+            request_timeout=self.timeout, connect_timeout=20.,
+            allow_nonstandard_methods=True,
+            header_callback=on_header, streaming_callback=on_chunk)
+        task = asyncio.ensure_future(httpclient.AsyncHTTPClient(
+            max_body_size=1024 * 1024 * 1024).fetch(req, raise_error=False))
+        task.add_done_callback(lambda _t: q.put_nowait(None))
+        # A transfer stopped on leaving ends in an error nobody asks for
+        task.add_done_callback(lambda t: t.cancelled() or t.exception())
+        await asyncio.wait([got_headers, task],
+                           return_when=asyncio.FIRST_COMPLETED)
+        if not got_headers.done():
+            r = task.result()
+            if r.code == 599:
+                # No answer at all (refused, timed out): raised, as aiohttp
+                # does
+                raise ClientConnectionError(str(r.error or "no answer"))
+            return ClientResponse(r.code, r.headers, q, task)
+        return ClientResponse(state["code"], state["headers"], q, task)
+
+    async def __aexit__(self, *_a: Any) -> None:
+        self._open = False
+        return None
+
+
+class ClientConnectionError(Exception):
+    pass
+
+
+class _Left(Exception):
+    """Raised into Tornado to stop a transfer nobody reads any more."""
+
+
+def _not_left(record: Any) -> bool:
+    """Tornado logs what a streaming callback raises as "Uncaught
+    exception": not this one, which is how a transfer is stopped."""
+    exc = record.exc_info[1] if record.exc_info else None
+    return not isinstance(exc, _Left)
+
+
+logging.getLogger("tornado.application").addFilter(_not_left)
+
+
+def why(e: BaseException) -> str:
+    """A failed connection in words a user can act on (the same words
+    standalone's scan uses)."""
+    import asyncio
+    import socket
+    text = str(e)
+    low = text.lower()
+    if isinstance(e, (asyncio.TimeoutError, TimeoutError)) or \
+            "timeout" in low or "timed out" in low:
+        return "No answer: timed out"
+    if isinstance(e, socket.gaierror) or "name or service not known" in low \
+            or "nodename nor servname" in low:
+        return "Unknown name: use the IP address"
+    if isinstance(e, ConnectionRefusedError) or "refused" in low:
+        return "Connection refused"
+    code = getattr(e, "code", None)
+    if code in (401, 403):
+        return "Moonraker wants a login (API key, or user name and password)"
+    if isinstance(e, (ConnectionError, OSError)) or \
+            type(e).__name__ == "StreamClosedError":
+        return "Connection lost"
+    return f"{type(e).__name__}: {text}" if text else type(e).__name__
+
+
+class _Msg:
+    def __init__(self, type_: WSMsgType, data: Any = None) -> None:
+        self.type = type_
+        self.data = data
+
+    def json(self) -> Any:
+        return jsonlib.loads(self.data)
+
+
+class ClientWebSocketResponse:
+    def __init__(self, conn: websocket.WebSocketClientConnection) -> None:
+        self._conn = conn
+        self.closed = False
+
+    async def __aenter__(self) -> "ClientWebSocketResponse":
+        return self
+
+    async def __aexit__(self, *_a: Any) -> None:
+        await self.close()
+
+    def __aiter__(self) -> "ClientWebSocketResponse":
+        return self
+
+    async def __anext__(self) -> _Msg:
+        if self.closed:
+            raise StopAsyncIteration
+        msg = await self._conn.read_message()
+        if msg is None:
+            self.closed = True
+            return _Msg(WSMsgType.CLOSED)
+        if isinstance(msg, bytes):
+            return _Msg(WSMsgType.ERROR if not msg else WSMsgType.TEXT,
+                        msg.decode("utf-8", "replace"))
+        return _Msg(WSMsgType.TEXT, msg)
+
+    async def send_json(self, data: Any) -> None:
+        if self.closed:
+            raise ClientConnectionError("websocket closed")
+        try:
+            await self._conn.write_message(jsonlib.dumps(data))
+        except websocket.WebSocketClosedError as e:
+            self.closed = True
+            raise ClientConnectionError("websocket closed") from e
+
+    async def close(self) -> None:
+        if not self.closed:
+            self.closed = True
+            self._conn.close()
+
+
+class ClientSession:
+    def __init__(self) -> None:
+        self.closed = False
+
+    def request(self, method: str, url: str, **kw: Any) -> _Request:
+        return _Request(method, url, **kw)
+
+    def get(self, url: str, **kw: Any) -> _Request:
+        return _Request("GET", url, **kw)
+
+    def post(self, url: str, **kw: Any) -> _Request:
+        return _Request("POST", url, **kw)
+
+    async def ws_connect(self, url: str, heartbeat: Optional[float] = None,
+                         max_msg_size: int = 4 * 1024 * 1024,
+                         **_kw: Any) -> ClientWebSocketResponse:
+        conn = await websocket.websocket_connect(
+            httpclient.HTTPRequest(url, connect_timeout=20.),
+            ping_interval=heartbeat, ping_timeout=heartbeat and heartbeat * 2,
+            max_message_size=max_msg_size)
+        return ClientWebSocketResponse(conn)
+
+    async def close(self) -> None:
+        self.closed = True

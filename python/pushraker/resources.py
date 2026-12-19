@@ -1,0 +1,43 @@
+"""Pushraker › About: the memory Pushraker uses (standalone only: on a
+printer it runs inside Moonraker, and its own share can't be told
+apart) and the storage its files take. Read when asked; nothing runs
+in between."""
+
+from __future__ import annotations
+
+import os
+from typing import Optional
+
+
+def rss() -> Optional[int]:
+    """The process's resident memory in bytes, now (Linux; None
+    elsewhere)."""
+    try:
+        with open("/proc/self/status", encoding="ascii") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def folder_size(*paths: str) -> int:
+    """Bytes in these files and folders (what can't be read: left out)."""
+    total = 0
+    for path in paths:
+        if not path:
+            continue
+        if os.path.isfile(path):
+            try:
+                total += os.path.getsize(path)
+            except OSError:
+                pass
+            continue
+        for root, _dirs, files in os.walk(path):
+            for name in files:
+                try:
+                    total += os.path.getsize(os.path.join(root, name))
+                except OSError:
+                    pass
+    return total

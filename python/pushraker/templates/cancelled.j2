@@ -1,0 +1,9 @@
+{{ event.file }}
+{# Cancelled because of a fault (After: when the fault was already sent) #}
+{% if event.fault %}
+{% if event.after_fault %}After: {% endif %}{{ event.fault.text }}
+{% endif %}
+{# Ended while Pushraker couldn't reach the printer (standalone): when #}
+{% if event.unseen %}
+Ended {% if event.ended_ago %}{{ event.ended_ago }} ago, {% endif %}while Pushraker couldn't reach the printer.
+{% endif %}

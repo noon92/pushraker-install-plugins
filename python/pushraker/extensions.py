@@ -103,6 +103,57 @@ log = logging.getLogger(__name__)
 
 # A harness's connector, as its row's tag names it (Plugins and harnesses)
 CONNECTOR_LABELS = {"moonraker": "Klipper", "bambu": "Bambu"}
+# A plugin's program built for each kind of computer (a manifest's
+# "builds": the FFmpeg plugin): release assets, gzipped, checked against
+# the manifest's checksums
+RELEASE_URL = ("https://github.com/noon92/pushraker/releases/download/"
+               "{tag}/{file}")
+MAX_BUILD = 64 * 1024 * 1024
+# The kinds of computer, as the builds are named, and how they're shown
+BUILD_NAMES = {"x86_64": "x86-64", "aarch64": "64-bit ARM",
+               "armv7": "32-bit ARM v7", "armv6": "32-bit ARM v6",
+               "riscv64": "RISC-V 64", "mipsel": "MIPS",
+               "darwin-arm64": "macOS (Apple silicon)",
+               "darwin-x86_64": "macOS (Intel)",
+               "windows-x86_64": "Windows (64-bit)"}
+
+
+def build_key() -> str:
+    """This computer's kind, as the builds are named ("" when none fits):
+    its system (Linux, macOS, Windows), then what Python itself runs as
+    (a 32-bit system on a 64-bit ARM board is armv7). Linux's are named
+    by processor alone."""
+    import platform
+    import struct
+    m = platform.machine().lower()
+    bits = struct.calcsize("P") * 8
+    if sys.platform == "darwin":
+        if bits != 64:
+            return ""
+        return "darwin-arm64" if m in ("arm64", "aarch64") \
+            else "darwin-x86_64" if m in ("x86_64", "amd64") else ""
+    if sys.platform.startswith(("win", "cygwin", "msys")):
+        return "windows-x86_64" if m in ("x86_64", "amd64") \
+            and bits == 64 else ""
+    if not sys.platform.startswith("linux"):
+        return ""
+    if m in ("x86_64", "amd64"):
+        return "x86_64" if bits == 64 else ""
+    if m in ("aarch64", "arm64", "armv8l", "armv8b"):
+        return "aarch64" if bits == 64 else "armv7"
+    if m.startswith("armv7"):
+        return "armv7"
+    if m.startswith("armv6"):
+        return "armv6"
+    if m == "riscv64":
+        return "riscv64" if bits == 64 else ""
+    if m.startswith("mips") and sys.byteorder == "little" and bits == 32:
+        return "mipsel"
+    return ""
+
+
+def build_name(key: str) -> str:
+    return BUILD_NAMES.get(key, key or "this computer")
 
 
 class Replaces(RuntimeError):
@@ -268,6 +319,23 @@ class Registry:
     def configure(self, install_dir: str) -> None:
         if install_dir != self.install_dir:
             self.install_dir = install_dir
+        # (before anything reads what's installed; not while an install
+        # is between its two renames)
+        with self._lock:
+            for base in (install_dir, self._third_dir()):
+                try:
+                    for name in os.listdir(base or ""):
+                        if not name.endswith(".old"):
+                            continue
+                        dest = os.path.join(base or "", name[:-4])
+                        if os.path.exists(dest):
+                            # A leftover beside the one in place: gone (a
+                            # plugin removed later came back from it)
+                            shutil.rmtree(dest + ".old", ignore_errors=True)
+                        else:
+                            self._put_back(dest)
+                except OSError:
+                    pass
         self._adopt()
         lib = self.pylib()
         if lib and lib not in sys.path:
@@ -381,6 +449,92 @@ class Registry:
         return sorted(found, key=lambda i: (
             self.catalog[i].get("kind") != "harness", i))
 
+    def _read_json(self, name: str, default: Any) -> Any:
+        p = os.path.join(self.install_dir, name) if self.install_dir \
+            else None
+        try:
+            with open(p) as f:          # type: ignore[arg-type]
+                got = json.load(f)
+            return got if isinstance(got, type(default)) else default
+        except (OSError, TypeError, ValueError):
+            return default
+
+    def _write_json(self, name: str, data: Any) -> None:
+        """Whole or not at all (a temporary file, then renamed): never a
+        half-written file another thread could read."""
+        if not self.install_dir:
+            return
+        p = os.path.join(self.install_dir, name)
+        try:
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p + ".tmp", "w") as f:
+                json.dump(data, f)
+            os.replace(p + ".tmp", p)
+        except OSError as e:
+            log.warning("[pushraker] %s: %s", p, e)
+
+    def hardware_new(self, key: str,
+                     ids: Optional[Sequence[str]]) -> List[str]:
+        """Plugin ids whose hardware a printer (key) has now and didn't
+        have when last seen (kept in hardware.json: what it has now, so
+        hardware that goes and comes back is new again). A printer not
+        seen before: recorded, nothing new (onboarding asked about it).
+        ids None: the printer removed, forgotten."""
+        # (each printer's ready runs this in a thread, all at once at
+        # start: read, change and write under the lock)
+        with self._lock:
+            seen = self._read_json("hardware.json", {})
+            was = seen.get(key)
+            if ids is None:
+                seen.pop(key, None)
+                new: List[str] = []
+            else:
+                now = sorted({str(i) for i in ids})
+                new = [i for i in now if i not in was] \
+                    if isinstance(was, list) else []
+                seen[key] = now
+            if seen.get(key) != was:
+                self._write_json("hardware.json", seen)
+        return new
+
+    def hardware_decline(self, key: str, ext_id: str, on: bool) -> None:
+        """A plugin removed from a printer on purpose (on: True), or put
+        back: its hardware isn't reported as new while it's declined."""
+        with self._lock:
+            seen = self._read_json("hardware.json", {})
+            got = seen.get("_declined")
+            declined = got if isinstance(got, dict) else {}
+            mine = set(declined.get(key) or [])
+            was = set(mine)
+            (mine.add if on else mine.discard)(str(ext_id))
+            if mine != was:
+                declined[key] = sorted(mine)
+                seen["_declined"] = declined
+                self._write_json("hardware.json", seen)
+
+    def hardware_declined(self, key: str) -> List[str]:
+        got = self._read_json("hardware.json", {}).get("_declined")
+        return list((got if isinstance(got, dict) else {}).get(key) or [])
+
+    def suggestions(self, objects: Sequence[str],
+                    on_printer: bool = True) -> List[Dict[str, Any]]:
+        """The official plugins for hardware these objects show (not
+        HelixScreen: a screen, found its own way), each {"id", "name",
+        "installed"}: what onboarding a printer offers, and what's
+        reported as new hardware later."""
+        try:
+            return [{"id": i, "name": str(self.catalog[i].get("name") or i),
+                     "installed": bool(self.installed(i))}
+                    for i in self.wanted(objects, on_printer)
+                    if self.catalog[i].get("kind") == "plugin"
+                    and self.catalog[i].get("match")
+                    and i != "helixscreen"
+                    # One for every printer, already here: nothing to add
+                    and not (self.catalog[i].get("global")
+                             and self.installed(i))]
+        except Exception:
+            return []
+
     def missing(self, objects: Sequence[str],
                 on_printer: bool = True) -> List[str]:
         """What this printer matches and doesn't have. Harnesses (the
@@ -391,12 +545,19 @@ class Registry:
         no = self.declined()
         out = []
         for i in self.wanted(objects, on_printer):
-            if self.installed(i) or i in no:
+            # (an earlier version's copy, used because this version's
+            # couldn't be downloaded, is still to get: tried again)
+            if (self.installed(i) and not self._stale.get(i)) or i in no:
                 continue
             if self.catalog[i].get("kind") == "plugin" and not self._had(i):
                 continue
             out.append(i)
         return out
+
+    def stale(self, ext_id: str) -> bool:
+        """Running an earlier version's copy, this version's not
+        downloaded yet (it works; it's tried again)."""
+        return bool(self._stale.get(ext_id))
 
     def _had(self, ext_id: str) -> bool:
         """An earlier version of this official extension is here (the user
@@ -435,16 +596,21 @@ class Registry:
         p = self._declined_path()
         if not p:
             return
-        now = set(self.declined())
-        if (ext_id in now) == on:
-            return
-        now = now | {ext_id} if on else now - {ext_id}
-        try:
-            os.makedirs(os.path.dirname(p), exist_ok=True)
-            with open(p, "w") as f:
-                json.dump(sorted(now), f)
-        except OSError as e:
-            log.warning("[pushraker] %s: %s", p, e)
+        # (read, changed and written as one, the new file put in place
+        # whole: two at once, or the power going, never emptied it)
+        with self._lock:
+            now = set(self.declined())
+            if (ext_id in now) == on:
+                return
+            now = now | {ext_id} if on else now - {ext_id}
+            try:
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                tmp = p + ".tmp"
+                with open(tmp, "w") as f:
+                    json.dump(sorted(now), f)
+                os.replace(tmp, p)
+            except OSError as e:
+                log.warning("[pushraker] %s: %s", p, e)
 
     def banner(self, current: Sequence[str], close: bool = False
                ) -> List[str]:
@@ -452,23 +618,12 @@ class Registry:
         per install: the keys (plugin@printer) closed, of those still
         found (one no longer found is forgotten, so it shows again if the
         hardware comes back). close: all of current are closed now."""
-        p = os.path.join(self.install_dir, "banner.json") \
-            if self.install_dir else None
-        try:
-            with open(p) as f:          # type: ignore[arg-type]
-                got = json.load(f)
-            was = {str(x) for x in got} if isinstance(got, list) else set()
-        except (OSError, TypeError, ValueError):
-            was = set()
-        now = {str(x)[:200] for x in list(current)[:200]}
-        closed = now if close else was & now
-        if closed != was and p:
-            try:
-                os.makedirs(os.path.dirname(p), exist_ok=True)
-                with open(p, "w") as f:
-                    json.dump(sorted(closed), f)
-            except OSError as e:
-                log.warning("[pushraker] %s: %s", p, e)
+        with self._lock:
+            was = {str(x) for x in self._read_json("banner.json", [])}
+            now = {str(x)[:200] for x in list(current)[:200]}
+            closed = now if close else was & now
+            if closed != was:
+                self._write_json("banner.json", sorted(closed))
         return sorted(closed)
 
     # -- getting them --
@@ -482,10 +637,14 @@ class Registry:
         with self._lock:
             self._install(ext_id, log_lines)
 
-    def _install(self, ext_id: str, log_lines: Optional[List[str]] = None
-                 ) -> None:
+    def _install(self, ext_id: str, log_lines: Optional[List[str]] = None,
+                 entry: Optional[Dict[str, Any]] = None) -> None:
+        """entry: the catalogue entry to install when it isn't the
+        catalogue's yet (an update: the catalogue changes once the files
+        are in place, so the installed version reads as installed while
+        the new one downloads)."""
         lines = log_lines if log_lines is not None else []
-        entry = self.catalog.get(ext_id)
+        entry = entry or self.catalog.get(ext_id)
         if not entry:
             raise RuntimeError(f"No official harness or plugin {ext_id!r}")
         if not self.install_dir:
@@ -511,7 +670,9 @@ class Registry:
                     continue
                 url = RAW_URL.format(ref=ref, folder=folder, id=ext_id,
                                      file=name)
-                lines.append(f"Downloading {url}")
+                # (each file's address in the log, not the console: the
+                # console stays short, docs/design.md)
+                log.debug("downloading %s", url)
                 try:
                     with (self.opener or urllib.request.urlopen)(
                             url, timeout=TIMEOUT) as r:
@@ -519,7 +680,7 @@ class Registry:
                                       + 65536)
                 except urllib.error.HTTPError as e:
                     if e.code == 404:
-                        lines.append("Not there (404)")
+                        log.debug("not there (404): %s", url)
                         continue
                     raise RuntimeError(f"Download failed: {e}") from None
                 except Exception as e:
@@ -527,8 +688,8 @@ class Registry:
                 if hashlib.sha256(body).hexdigest() == digest:
                     data = body
                     break
-                lines.append("Checksum doesn't match this version; "
-                             "trying the next place")
+                log.debug("checksum doesn't match this version: %s; "
+                          "trying the next place", url)
             if data is None:
                 # Last: where the version history says this version is (a
                 # test build's own version, or one no tag has)
@@ -536,7 +697,7 @@ class Registry:
                 if commit:
                     url = RAW_URL.format(ref=commit, folder=folder,
                                          id=ext_id, file=name)
-                    lines.append(f"Downloading {url}")
+                    log.debug("downloading %s", url)
                     try:
                         with (self.opener or urllib.request.urlopen)(
                                 url, timeout=TIMEOUT) as r:
@@ -552,11 +713,62 @@ class Registry:
                     f"{entry.get('version') or ''}'s checksum (GitHub may "
                     "not have it yet: try again in a few minutes)")
             got[name] = data
-        lines.append(f"Checksums OK ({len(got)} files)")
+        log.info("%s: checksums OK (%d files)", ext_id, len(got))
+        # A program built for this kind of computer (the FFmpeg plugin)
+        program = self._build(ext_id, entry, lines) \
+            if entry.get("builds") is not None else None
+        if program is not None:
+            got[program[0]] = program[1]
         self._write(self._official_dir(ext_id), got)
+        if program is not None:
+            os.chmod(os.path.join(self._official_dir(ext_id) or "",
+                                  program[0]), 0o755)
         self.forget(ext_id)
         self._stale.pop(ext_id, None)
-        lines.append(f"Installed {entry.get('name', ext_id)}")
+        # (with its version: the same line ends an update)
+        lines.append(f"Installed {entry.get('name', ext_id)} "
+                     f"{entry.get('version') or ''}".rstrip())
+
+    def _build(self, ext_id: str, entry: Dict[str, Any],
+               lines: List[str]) -> Tuple[str, bytes]:
+        """The manifest's build for this computer, downloaded from its
+        release and checked: ("bin/<program>", its bytes)."""
+        import gzip
+        key = build_key()
+        b = (entry.get("builds") or {}).get(key)
+        name = str(entry.get("name") or ext_id)
+        if not isinstance(b, dict) or not b.get("file"):
+            raise RuntimeError(f"{name}: no build for {build_name(key)} "
+                               f"({sys.platform}, "
+                               f"{__import__('platform').machine()})")
+        url = RELEASE_URL.format(tag=entry.get("release") or "",
+                                 file=b["file"])
+        log.debug("downloading %s", url)
+        try:
+            with (self.opener or urllib.request.urlopen)(
+                    url, timeout=TIMEOUT * 4) as r:
+                body = r.read(MAX_BUILD + 1)
+        except Exception as e:
+            raise RuntimeError(f"Download failed: {e}") from None
+        out = self._unpacked(ext_id, entry, b, body)
+        lines.append(f"{name}: the {build_name(key)} build")
+        return out
+
+    @staticmethod
+    def _unpacked(ext_id: str, entry: Dict[str, Any], b: Dict[str, Any],
+                  body: bytes) -> Tuple[str, bytes]:
+        """A build's release file, checked and unpacked."""
+        import gzip
+        name = str(entry.get("name") or ext_id)
+        if len(body) > MAX_BUILD or \
+                hashlib.sha256(body).hexdigest() != b.get("sha256"):
+            raise RuntimeError(f"{name}: the {build_name(build_key())} "
+                               "build's checksum doesn't match")
+        data = gzip.decompress(body)
+        # (a plain file name: never a path out of the plugin's folder)
+        program = os.path.basename(str(b.get("program") or ext_id).replace(
+            "\\", "/")) or ext_id
+        return "bin/" + program, data
 
     def install_files(self, ext_id: str, source_dir: str) -> None:
         """An official extension from a folder at hand (a firmware image
@@ -573,7 +785,26 @@ class Registry:
                 raise RuntimeError(f"{name}: checksum doesn't match "
                                    f"Pushraker {self.version}")
             got[name] = data
+        program = None
+        if entry.get("builds") is not None:
+            # Its program for this computer: the release's file, put in
+            # the same folder (checked like a downloaded one)
+            b = (entry.get("builds") or {}).get(build_key()) or {}
+            try:
+                with open(os.path.join(source_dir, os.path.basename(
+                        str(b.get("file") or "-"))), "rb") as f:
+                    body = f.read(MAX_BUILD + 1)
+            except OSError:
+                raise RuntimeError(
+                    f"{entry.get('name', ext_id)}: its program for "
+                    f"{build_name(build_key())} ({b.get('file') or 'none'}"
+                    f") isn't in {source_dir}") from None
+            program = self._unpacked(ext_id, entry, b, body)
+            got[program[0]] = program[1]
         self._write(self._official_dir(ext_id), got)
+        if program is not None:
+            os.chmod(os.path.join(self._official_dir(ext_id) or "",
+                                  program[0]), 0o755)
         self.forget(ext_id)
 
     def _write(self, dest: Optional[str], files: Dict[str, bytes]) -> None:
@@ -593,14 +824,31 @@ class Registry:
                 with open(path, "wb") as f:
                     f.write(data)
             old = dest + ".old"
+            self._put_back(dest)
             shutil.rmtree(old, ignore_errors=True)
             if os.path.exists(dest):
                 os.replace(dest, old)
-            os.replace(tmp, dest)
+            try:
+                os.replace(tmp, dest)
+            except Exception:
+                self._put_back(dest)
+                raise
             shutil.rmtree(old, ignore_errors=True)
         except Exception:
             shutil.rmtree(tmp, ignore_errors=True)
             raise
+
+    @staticmethod
+    def _put_back(dest: str) -> None:
+        """An install stopped between its two renames (a power cut, a full
+        disk) left the version that was there as <id>.old and nothing in
+        its place: back where it was."""
+        old = dest + ".old"
+        try:
+            if os.path.isdir(old) and not os.path.exists(dest):
+                os.replace(old, dest)
+        except OSError:
+            pass
 
     def ensure(self, objects: Sequence[str], on_printer: bool = True,
                log_lines: Optional[List[str]] = None,
@@ -627,11 +875,14 @@ class Registry:
                     d = self._official_dir(ext_id)
                     if d and os.path.isfile(os.path.join(d, "__init__.py")):
                         # An earlier version's copy: better than none
-                        self._stale[ext_id] = True
-                        self.forget(ext_id)
-                        log.warning("[pushraker] %s: this version's copy "
-                                    "couldn't be downloaded (%s); using the "
-                                    "one installed before", ext_id, e)
+                        # (said and loaded once, not at every retry)
+                        if not self._stale.get(ext_id):
+                            self._stale[ext_id] = True
+                            self.forget(ext_id)
+                            log.warning(
+                                "[pushraker] %s: this version's copy "
+                                "couldn't be downloaded (%s); using the "
+                                "one installed before", ext_id, e)
                     else:
                         log.warning("[pushraker] %s not installed: %s",
                                     ext_id, e)
@@ -944,12 +1195,9 @@ class Registry:
                 f"{new.get('name', ext_id)} {new.get('version')} needs "
                 f"Pushraker {new.get('requires_pushraker')} or newer")
         with self._lock:
-            self.catalog[ext_id] = dict(new, adopted=True)
-            try:
-                self._install(ext_id, log_lines)
-            except Exception:
-                self.catalog[ext_id] = old
-                raise
+            entry = dict(new, adopted=True)
+            self._install(ext_id, log_lines, entry)
+            self.catalog[ext_id] = entry
             st = self._state()
             st.setdefault("adopted", {})[ext_id] = new
             (st.get("held") or {}).pop(ext_id, None)
@@ -1110,6 +1358,33 @@ class Registry:
             st["auto_off"] = off
             self._save_state(st)
 
+    def options(self, ext_id: str) -> Dict[str, Any]:
+        """A plugin's own settings (its manifest's "options"), as chosen,
+        else their defaults."""
+        man = self.manifest(ext_id) or self.catalog.get(ext_id) or {}
+        chosen = (self._state().get("options") or {}).get(ext_id) or {}
+        return {str(o.get("id")): chosen.get(str(o.get("id")),
+                                             o.get("default"))
+                for o in man.get("options") or [] if o.get("id")}
+
+    def set_option(self, ext_id: str, key: str, value: Any) -> None:
+        """One of a plugin's own settings chosen (its Settings). Only one
+        its manifest declares; a yes/no one stored as true or false."""
+        man = self.manifest(ext_id) or self.catalog.get(ext_id) or {}
+        decl = {str(o.get("id")): o for o in man.get("options") or []}
+        if key not in decl:
+            raise RuntimeError(f"{ext_id} has no setting {key}")
+        if decl[key].get("type", "bool") == "bool":
+            value = bool(value)
+        with self._lock:
+            st = self._state()
+            opts = dict(st.get("options") or {})
+            mine = dict(opts.get(ext_id) or {})
+            mine[key] = value
+            opts[ext_id] = mine
+            st["options"] = opts
+            self._save_state(st)
+
     def unnotified(self) -> List[Dict[str, Any]]:
         """Updates not notified yet, of plugins and harnesses whose
         automatic check is on (mark_notified once one has gone out: one
@@ -1126,12 +1401,13 @@ class Registry:
             self._save_state(st)
 
     def _forget_versions(self, ext_id: str) -> None:
-        """Removed: its held, taken and notified versions forgotten, so an
-        install later starts from Pushraker's own."""
+        """Removed: its held, taken and notified versions and its own
+        settings forgotten, so an install later starts from Pushraker's
+        own."""
         with self._lock:
             st = self._state()
             hit = False
-            for k in ("held", "adopted", "notified"):
+            for k in ("held", "adopted", "notified", "options"):
                 if ext_id in (st.get(k) or {}):
                     st[k].pop(ext_id)
                     hit = True
@@ -1145,6 +1421,8 @@ class Registry:
             return
         if self.custom(ext_id):
             # Someone else's version: gone, Pushraker's own back
+            shutil.rmtree((self._third_dir(ext_id) or "") + ".old",
+                          ignore_errors=True)
             shutil.rmtree(self._third_dir(ext_id) or "")
             self.forget(ext_id)
             return
@@ -1152,8 +1430,10 @@ class Registry:
             self._set_declined(ext_id, True)
         self._forget_versions(ext_id)
         for d in (self._official_dir(ext_id), self._third_dir(ext_id)):
-            if d and ext_id and ID_RE.match(ext_id) and os.path.isdir(d):
-                shutil.rmtree(d)
+            if d and ext_id and ID_RE.match(ext_id):
+                shutil.rmtree(d + ".old", ignore_errors=True)
+                if os.path.isdir(d):
+                    shutil.rmtree(d)
         self.forget(ext_id)
 
     # -- loading --
@@ -1161,7 +1441,12 @@ class Registry:
     def forget(self, ext_id: str) -> None:
         self._modules.pop(ext_id, None)
         self._failed.pop(ext_id, None)
-        sys.modules.pop(_module_name(ext_id), None)
+        # (its own modules with it: a plugin of several files otherwise
+        # ran its new __init__ with the old ones until a restart)
+        name = _module_name(ext_id)
+        for k in [k for k in list(sys.modules)
+                  if k == name or k.startswith(name + ".")]:
+            sys.modules.pop(k, None)
 
     def module(self, ext_id: str) -> Optional[ModuleType]:
         """An installed extension's module (imported once), or None."""
@@ -1258,6 +1543,34 @@ class Registry:
             out.extend(str(x) for x in e.get("events") or [])
         return list(dict.fromkeys(out))
 
+    def harnesses_other(self) -> List[Dict[str, Any]]:
+        """Pushraker › Plugins and harnesses, under the harness list: the
+        official harnesses not here, and what each connector covers with
+        no harness of its own (its "covers": Stock Klipper, other Bambu
+        Lab printers): the printers supported out of the box. Shown only,
+        not installed from there."""
+        out = []
+        for ext_id, man in self.catalog.items():
+            cov = man.get("covers") if man.get("kind") == "harness" \
+                and man.get("connector") == ext_id else None
+            if isinstance(cov, dict) and cov.get("name"):
+                out.append({"id": ext_id, "name": str(cov["name"]),
+                            "connector": CONNECTOR_LABELS.get(ext_id, ""),
+                            "models": list(cov.get("models") or []),
+                            "experimental": list(cov.get("experimental")
+                                                 or [])})
+            if not self.updatable(man) or man.get("kind") != "harness" \
+                    or self.installed(ext_id):
+                continue
+            exp = list(man.get("experimental") or [])
+            out.append({"id": ext_id, "name": str(man.get("name") or ext_id),
+                        "connector": CONNECTOR_LABELS.get(
+                            str(man.get("connector") or ""), ""),
+                        "models": [m for m in man.get("models") or []
+                                   if m not in exp],
+                        "experimental": exp})
+        return sorted(out, key=lambda x: x["name"].lower())
+
     def overview(self, objects: Sequence[str],
                  on_printer: bool = True) -> List[Dict[str, Any]]:
         """For the Plugins tab: every official and installed third-party
@@ -1297,6 +1610,17 @@ class Registry:
                 "docs": _docs_url(man, bool(man.get("third_party"))),
                 "error": self._failed.get(ext_id),
                 "size": man.get("size"),
+                # "2.0 MB": next to the version offered (its build for
+                # this computer included)
+                "size_text": size_text(ext_id),
+                "global": bool(man.get("global")),
+                # Its own settings (its Settings): each declared one, with
+                # its value now
+                "options": [dict(o, value=self.options(ext_id).get(
+                    str(o.get("id")))) for o in man.get("options") or []],
+                # A plugin built for each kind of computer: this one's
+                "build": build_name(build_key())
+                if man.get("builds") is not None else "",
                 "printer_changes": list(man.get("printer_changes") or []),
             })
         return rows
@@ -1330,8 +1654,38 @@ def _read_manifest(folder: str) -> Optional[Dict[str, Any]]:
                     not ID_RE.match(str(man.get("id"))):
                 return None
             man["kind"] = kind
-            return man
+            return _shaped(man)
     return None
+
+
+def _shaped(man: Dict[str, Any]) -> Dict[str, Any]:
+    """A manifest with each field the kind of thing it's read as: someone
+    else's plugin with a list where a table belongs made the Plugins page
+    fail to load, with no way left to remove the plugin."""
+    for key in ("match", "builds", "files"):
+        if key in man and not isinstance(man[key], dict):
+            man.pop(key)
+    for key in ("rows", "models", "experimental", "printer_changes"):
+        # (experimental: a plugin's is yes or no, a harness's the models)
+        if key in man and not (key == "experimental"
+                               and isinstance(man[key], bool)):
+            man[key] = [str(x) for x in man[key]] \
+                if isinstance(man[key], (list, tuple)) else []
+    if "standalone_requires" in man:
+        man["standalone_requires"] = [
+            r for r in man["standalone_requires"]
+            if isinstance(r, (dict, str))] \
+            if isinstance(man["standalone_requires"], list) else []
+    if "options" in man:
+        man["options"] = [o for o in man["options"]
+                          if isinstance(o, dict) and o.get("id")] \
+            if isinstance(man["options"], list) else []
+    for key in ("name", "description", "version", "url", "docs", "type",
+                "maker", "connector", "requires", "release"):
+        if key in man and not isinstance(man[key], str):
+            man[key] = str(man[key]) if isinstance(
+                man[key], (int, float)) else ""
+    return man
 
 
 def _find_manifests(root: str) -> List[Tuple[str, Dict[str, Any]]]:
@@ -1470,12 +1824,23 @@ def active(ext_id: str, objects: Sequence[str],
 def download_size(ext_id: str) -> str:
     """" (62 KB)": an official harness's or plugin's download size, for
     the console; "" when not known."""
-    size = int((REGISTRY.catalog.get(ext_id) or {}).get("size")
-               or 0)
+    text = size_text(ext_id)
+    return f" ({text})" if text else ""
+
+
+def size_text(ext_id: str) -> str:
+    """"62 KB", "2.0 MB": an official harness's or plugin's download size
+    on this computer (its build for this computer included); "" when not
+    known."""
+    entry = REGISTRY.catalog.get(ext_id) or {}
+    # (with its program's download for this computer, if it has one)
+    size = int(entry.get("size") or 0) + int(
+        ((entry.get("builds") or {}).get(build_key()) or {}).get("size")
+        or 0)
     if not size:
         return ""
-    return f" ({size / 1024:.0f} KB)" if size < 1024 * 1024 else \
-        f" ({size / 1024 / 1024:.1f} MB)"
+    return f"{size / 1024:.0f} KB" if size < 1024 * 1024 else \
+        f"{size / 1024 / 1024:.1f} MB"
 
 
 def is_connector(ext_id: str) -> bool:

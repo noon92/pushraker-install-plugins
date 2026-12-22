@@ -37,8 +37,10 @@ names, macro comments). The download says so."""
 
 from __future__ import annotations
 
+import functools
+import json
 import re
-from typing import Callable, Iterable, List, Optional
+from typing import Any, Callable, Iterable, List, Optional
 
 REMOVED = "<removed>"
 
@@ -61,8 +63,10 @@ EMAIL = re.compile(r"(?i)(?<![\w.+-])[\w.+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)*"
 UUID = re.compile(r"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}"
                   r"-[0-9a-f]{12}\b")
 # Credentials inside a URL: scheme://user:pass@ and scheme://token@
+# (a password may itself hold @, / or #: with a user:password, up to the
+# address's last @)
 URL_CRED = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/@\s:\"']+"
-                      r"(?::[^/@\s\"']*)?@")
+                      r"(?::[^\s\"'?]*)?@")
 # Also as Telegram's own API has it: ".../bot123456:AA.../sendMessage"
 TELEGRAM_TOKEN = re.compile(r"(?:\b|(?<=bot))\d{6,12}:[A-Za-z0-9_-]{30,}\b")
 # An ntfy.sh topic is the only lock on it: https://ntfy.sh/<topic>
@@ -71,7 +75,11 @@ NTFY_TOPIC = re.compile(r"(?i)(\bhttps?://ntfy\.sh/)(?!docs(?![\w-])|static/|"
 # A Pushover user key in a URL: "user" says nothing, the value does
 URL_USER = re.compile(r"(?i)([?&]user=)[A-Za-z0-9]{20,}")
 # With or without the host (a request line in a log has only the path)
-DISCORD_HOOK = re.compile(r"(?i)((?:discord(?:app)?\.com)?/api/webhooks/)"
+# "Sent ntfy notification to 'https://my.server/the-topic'." (Apprise)
+NTFY_SENT = re.compile(r"(?i)(ntfy notification to '?[a-z]+://[^/'\s]+/)"
+                       r"[^'\s]+")
+DISCORD_HOOK = re.compile(r"(?i)((?:discord(?:app)?\.com)?/api/"
+                          r"(?:v\d+/)?webhooks/)"
                           r"[^\s\"'<>]+")
 JWT = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
                  r"\.[A-Za-z0-9_-]{8,}\b")
@@ -88,10 +96,12 @@ SERIAL_PATH = re.compile(r"(/dev/serial/by-(?:id|path)/[^\s\"']*?_)"
 # the name (parts split by _ . -), so "bypass" or "variable_user_..."
 # aren't
 _SECRET_WORDS = (r"(?:pass|password|passwd|passphrase|token|tokens|secret|"
+                 r"accesstoken|refreshtoken|authtoken|apitoken|"
+                 r"clientsecret|authorization|"
                  r"secrets|apikey|api_key|key|access_code|accesscode|auth|"
                  r"credential|credentials|cookie|session|private|webhook|"
                  r"psk|topic|serial_number|serialnumber|email|e_mail|phone|"
-                 r"username|login|dest_channels|webhook_url|chat_id|chatid|"
+                 r"username|login|dest_channels|system_channels|webhook_url|chat_id|chatid|"
                  r"user_key|userkey|user_id|channel_id|recipient|recipients|"
                  r"sender|sn|usn|ssid|essid)")
 _SECRET_NAME = (r"(?:[A-Za-z0-9]+[_.-])*" + _SECRET_WORDS +
@@ -121,8 +131,12 @@ from . import __version__ as _version
 # Not an address: this Pushraker's version, where it has four numbers
 _OWN_VERSION = (re.match(r"\d+(?:\.\d+)*", _version) or [""])[0]
 
+@functools.lru_cache(maxsize=4096)
 def _secret_name(name: str) -> bool:
-    """A name with one of the secret words as a whole part of it."""
+    """A name with one of the secret words as a whole part of it. (The
+    same few hundred names come by millions of times: remembered.)"""
+    # ("accessToken", "clientSecret": as access_token, client_secret)
+    name = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", name)
     parts = re.split(r"[_.-]", name.lower())
     if not all(parts):
         return False
@@ -274,6 +288,12 @@ def _host(m: "re.Match[str]", keep: Iterable[str] = ()) -> str:
 # (several times faster on large logs)
 _PART = 64 * 1024
 _SECRET_WORD = re.compile(r"(?<![a-z0-9])" + _SECRET_WORDS + r"(?![a-z0-9])")
+# A secret word starting a camelCase name's later part ("userToken")
+_CAMEL_SECRET = re.compile(
+    r"[a-z0-9](?:" + "|".join(sorted(
+        {w.capitalize() for w in _SECRET_WORDS[3:-1].split("|")
+         if "_" not in w} | {"Id", "Code", "Number", "Name"},
+        key=len, reverse=True)) + r")s?(?![a-z])")
 # Four hex pairs in a row (a MAC has six): not a time ("12:34:56")
 _HEXPAIR = re.compile(r"[0-9a-fA-F]{2}[:-][0-9a-fA-F]{2}[:-]"
                       r"[0-9a-fA-F]{2}[:-][0-9a-fA-F]{2}")
@@ -307,9 +327,12 @@ def _parts(text: str) -> List[str]:
 def _scrub_part(text: str, keep: Iterable[str] = ()) -> str:
     low = text.lower()
     url = "://" in text
-    if "/api/webhooks/" in low:
+    if "/webhooks/" in low:
         text = DISCORD_HOOK.sub(r"\1" + REMOVED, text)
     if url:
+        if "ntfy notification to" in low:
+            # Apprise's own line, with the topic after one's own server
+            text = NTFY_SENT.sub(r"\1" + REMOVED, text)
         text = NOTIFY_URL.sub(lambda m: m.group(1) + "://" + REMOVED, text)
         if "ntfy.sh/" in low:
             text = NTFY_TOPIC.sub(r"\1" + REMOVED, text)
@@ -328,7 +351,8 @@ def _scrub_part(text: str, keep: Iterable[str] = ()) -> str:
             "+" in m.group(0) or "/" in m.group(0)) and any(
             c.isdigit() for c in m.group(0)) else m.group(0), text)
     text = TELEGRAM_TOKEN.sub(REMOVED, text)
-    if _SECRET_WORD.search(low):
+    # (also inside a camelCase name: "userToken", "wifiPassword")
+    if _SECRET_WORD.search(low) or _CAMEL_SECRET.search(text):
         if '"' in text:
             text = _JSON_PAIR.sub(lambda m: m.group(1) + '"' + REMOVED + '"'
                                   if _secret_name(m.group(2))
@@ -373,6 +397,76 @@ def _scrub_part(text: str, keep: Iterable[str] = ()) -> str:
     return text
 
 
+# A value with nothing in it that any pattern looks for: letters, spaces,
+# _ and - only, and short (no address, number, path or token fits)
+_PLAIN = re.compile(r"[A-Za-z _-]{0,24}|[A-Za-z0-9 _-]{0,7}")
+_NAME = re.compile(r"[A-Za-z0-9_.-]+")
+REC_MARK = " REC "
+REC_MIN = 400
+
+
+@functools.lru_cache(maxsize=16384)
+def _scrub_short(text: str, keep: Any) -> str:
+    """A short text from the recording, scrubbed once: the same names
+    and values come by in every line."""
+    return _scrub_part(text, keep)
+
+
+def _scrub_value(v: Any, keep: Iterable[str]) -> Any:
+    """A value read from JSON, scrubbed: texts as any text is, a value
+    under a private name removed (as _JSON_PAIR does), numbers left (no
+    pattern is meant for them; read as text, a long count could look
+    like a phone number)."""
+    if isinstance(v, str):
+        return v if _PLAIN.fullmatch(v) else _scrub_short(v, keep) \
+            if len(v) <= 200 else _scrub_part(v, keep)
+    if isinstance(v, dict):
+        out = {}
+        for k, x in v.items():
+            k = str(k)
+            if not _PLAIN.fullmatch(k):
+                k = _scrub_short(k, keep)
+                # (two names scrubbed to the same text: both kept)
+                n = 1
+                while k in out:
+                    n += 1
+                    k = f"{k.split(' #')[0]} #{n}"
+            if isinstance(x, (str, int, float)) and not isinstance(x, bool) \
+                    and _NAME.fullmatch(k) and _secret_name(k):
+                out[k] = REMOVED
+            else:
+                out[k] = _scrub_value(x, keep)
+        return out
+    if isinstance(v, list):
+        return [_scrub_value(x, keep) for x in v]
+    return v
+
+
+def _scrub_rec(line: str, keep: Iterable[str]) -> Optional[str]:
+    """A line of the debug recording ("... REC [printer] [time, kind,
+    {values}]", debuglog.py), scrubbed by reading its values instead of
+    searching the whole line with every pattern: a snapshot of a
+    printer's state is hundreds of KB, nearly all of it numbers. None
+    when it isn't one after all (scrubbed as any line then)."""
+    i = line.find(REC_MARK)
+    if i < 0:
+        return None
+    j = i + len(REC_MARK)
+    if line[j:j + 1] == "[" and not line[j + 1:j + 2].isdigit():
+        k = line.find("] [", j)
+        if k < 0:
+            return None
+        j = k + 2
+    try:
+        data = json.loads(line[j:])
+    except ValueError:
+        return None
+    if not isinstance(data, list):
+        return None
+    return _scrub_part(line[:j], keep) + json.dumps(
+        _scrub_value(data, keep))
+
+
 def scrub_text(text: str, literals: Iterable[str] = (),
                progress: Optional[Callable[[int], None]] = None) -> str:
     """Everything that looks private out of a piece of text. `progress`:
@@ -384,6 +478,32 @@ def scrub_text(text: str, literals: Iterable[str] = (),
         text = text.replace(lit, REMOVED)
     keep = frozenset(x.lower() for x in UPSTREAM.findall(text)) \
         if "upstream" in text else frozenset()
+    if REC_MARK in text:
+        # The debug recording's long lines, each read as what it is
+        out, done, plain = [], 0, []
+
+        def flush() -> None:
+            if plain:
+                out.append(_scrub_plain("\n".join(plain), keep))
+                plain.clear()
+        lines = text.split("\n")
+        for n, line in enumerate(lines):
+            got = _scrub_rec(line, keep) if len(line) >= REC_MIN else None
+            if got is None:
+                plain.append(line)
+            else:
+                flush()
+                out.append(got)
+            done += len(line) + 1
+            if progress and (got is not None or n % 200 == 0):
+                progress(min(done, len(text)))
+        flush()
+        return "\n".join(out)
+    return _scrub_plain(text, keep, progress)
+
+
+def _scrub_plain(text: str, keep: Iterable[str] = (),
+                 progress: Optional[Callable[[int], None]] = None) -> str:
     out, done = [], 0
     for part in _parts(text):
         out.append(_scrub_part(part, keep))

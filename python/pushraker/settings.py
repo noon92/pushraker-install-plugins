@@ -18,6 +18,7 @@ import configparser
 import io
 import ipaddress
 import json
+import logging
 import os
 import re
 import urllib.error
@@ -165,6 +166,17 @@ ROWS = [
     # title says "(security)". Not where the firmware brings Pushraker
     ("pushraker_update", "Pushraker updates", "⬆️", True, "default", None,
      "pushraker", False),
+    # Hardware a plugin supports, newly seen on a printer already added
+    # (never while adding one: onboarding asks then), its plugin not on
+    # for that printer; found together, one notification. Text not
+    # editable
+    ("pushraker_hardware", "New supported hardware detected", "🧩", True,
+     "default", None, "pushraker", True),
+    # Download diagnostics finished (21 Dec): its link (kept 24 hours),
+    # sent because a download can take minutes and the page needn't stay
+    # open. Text not editable
+    ("pushraker_diagnostics", "Diagnostics ready", "📦", True, "default",
+     None, "pushraker", True),
     ("macro", "Incoming (external) notifications", "📣", True, "default", "snapshot",
      "pushraker", False),
 ]
@@ -172,12 +184,14 @@ ROW_IDS = [r[0] for r in ROWS]
 # Notifications whose text can't be edited (pushraker's own): the editor
 # shows it read-only, and edits to it are dropped. The rest (the limit,
 # the status card...) is the user's, as the priority is
-LOCKED_ROWS = ("pushraker_error",)
+LOCKED_ROWS = ("pushraker_error", "pushraker_hardware",
+               "pushraker_diagnostics")
 LOCKED_FIELDS = ("title", "contents")
 # Pushraker's own notifications, set once for every printer (Pushraker ›
 # General): on standalone each printer keeps a copy, and a save on one
 # copies them to the others (copy_universal)
-UNIVERSAL_ROWS = ("pushraker_error", "pushraker_update")
+UNIVERSAL_ROWS = ("pushraker_error", "pushraker_update", "pushraker_hardware",
+                  "pushraker_diagnostics")
 
 # Notification templates (templates/<key>.title.j2 and <key>.j2): key, the
 # row whose destinations it uses, its name on the page, the image it sends
@@ -239,6 +253,10 @@ TEMPLATES = [
     ("updates", "updates", "Software updates", "none", ("none",)),
     ("pushraker_update", "pushraker_update", "Pushraker updates", "none",
      ("none",)),
+    ("pushraker_hardware", "pushraker_hardware",
+     "New supported hardware detected", "none", ("none",)),
+    ("pushraker_diagnostics", "pushraker_diagnostics", "Diagnostics ready",
+     "none", ("none",)),
     ("filament_short", "filament_short", "Not enough filament", "graphic",
      SPOOL_IMAGES),
     ("filament_low", "filament_low", "Spool running low", "graphic",
@@ -530,8 +548,12 @@ class Env:
                  time_default: str = "blend",
                  app_urls: Optional[List[Dict[str, str]]] = None,
                  bridge_url: str = "",
-                 mmu_ui: Optional[List[Dict[str, Any]]] = None) -> None:
+                 mmu_ui: Optional[List[Dict[str, Any]]] = None,
+                 printer_host: str = "") -> None:
         self.cameras = cameras or {}
+        # The printer's own network address (where Pushraker reaches it):
+        # an MMU panel's link when General has no address
+        self.printer_host = printer_host
         # This printer's MMUs' web panels (their plugins' MMU_UI): [{"name",
         # "port", "path"}]
         self.mmu_ui = list(mmu_ui or [])
@@ -575,6 +597,9 @@ DEST_DEFAULTS: Dict[str, Any] = {
     "gotify_server": "",
     "telegram_chat": "",
     "discord_user": "",
+    # Its Telegram chat or Discord user couldn't be looked up (the
+    # message): marked, looked up again before each notification
+    "lookup_failed": "",
     "discord_mention": "",
     "secret": "",
     "secret_for": "",       # the service the push secret belongs to
@@ -674,12 +699,19 @@ def _defaults(name: str) -> Dict[str, Any]:
         "system_channels": {},
         # The notifications' buttons (DEFAULT_BUTTONS, clean_buttons)
         "buttons": json.loads(json.dumps(DEFAULT_BUTTONS)),
+        # A plugin's web page for this printer, typed in its Settings in
+        # place of the default (plugin id: address); none: the default
+        "plugin_links": {},
         # Each notification's template and image, where they differ from
         # the default: {key: {title, contents, image, camera, remaining}}.
         # What isn't here follows the default, also after an upgrade.
         "templates": {},
         # Notifications of the user's own: [pushraker custom <name>]
         "custom": [],
+        # ...and the ones in the file that couldn't be loaded, kept as
+        # typed (custom_kept); a reset of the custom notifications takes
+        # them too
+        "custom_kept": [],
     }
 
 
@@ -753,6 +785,21 @@ def _to_part(r: Dict[str, Any]) -> str:
 def when_template(when: str) -> str:
     """A condition as a template that reads "1" when it's true."""
     return "{% if (" + (when or "false") + ") %}1{% endif %}"
+
+
+def when_error(message: str, when: str = "") -> str:
+    """A mistake in a condition, in the user's terms: the condition is
+    checked inside brackets of pushraker's own (when_template), and one
+    that ends too soon ("temperature >") was reported as an unexpected
+    ")" or "}" the user never typed."""
+    if when.count(")") > when.count("(") or "}" in when:
+        return message      # (a bracket of the user's own is the mistake)
+    if re.search(r"unexpected '[)}]'|unexpected end of template|"
+                 r"got 'end of statement block'", message):
+        head = re.match(r"(line \d+: )", message)
+        return (head.group(1) if head else "") + \
+            "the condition isn't finished (something is missing at its end)"
+    return message
 
 
 def clean_custom(items: Any, strict: bool = False) -> List[Dict[str, Any]]:
@@ -832,13 +879,20 @@ def clean_custom(items: Any, strict: bool = False) -> List[Dict[str, Any]]:
             for field, text in (("When", when_template(c["when"])),
                                 ("title", c["title"]),
                                 ("contents", c["contents"])):
-                left = engine.RX_PLACEHOLDER.search(
-                    c["when"] if field == "When" else text)
+                # (a When is all expression; a title or a message only
+                # inside its {{ }} and {% %})
+                m = engine.RX_PLACEHOLDER.search(c["when"]) \
+                    if field == "When" else None
+                left = m.group(0) if m else next(iter(
+                    engine.placeholders(text) if field != "When" else []),
+                    None)
                 if left:
                     raise ConfigError(f"{name}: replace # in "
-                                      f"{left.group(0)} with a number")
+                                      f"{left} with a number")
                 bad = engine.check(text)
                 if bad:
+                    if field == "When":
+                        bad = when_error(bad, c["when"])
                     raise ConfigError(f"{name}, {field}: {bad}")
         except ConfigError:
             if strict:
@@ -871,7 +925,42 @@ def custom_lines(s: Dict[str, Any]) -> List[str]:
                   "repeat: " + (str(c["repeat_minutes"])
                                 if c["repeat"] == "minutes"
                                 else c["repeat"])]
+    # The ones that couldn't be loaded (custom_kept): written back as
+    # they were, never lost to the next save
+    names = {str(c["name"]).lower() for c in s.get("custom") or []}
+    for k in s.get("custom_kept") or []:
+        if not isinstance(k, dict) or str(k.get("name", "")).lower() in names:
+            continue
+        lines += ["", "# Not loaded (a mistake in it, or a newer "
+                  "Pushraker's): fix it here or delete it",
+                  f"[{CUSTOM_SECTION}{k['name']}]"]
+        lines += [f"{key}: " + str(v).replace("\n", "\n  ")
+                  for key, v in (k.get("items") or {}).items()]
     return lines
+
+
+def custom_kept(cfg: Any, loaded: List[Dict[str, Any]]
+                ) -> List[Dict[str, Any]]:
+    """The [pushraker custom <name>] sections that didn't load (a mistake
+    typed in the file, something a newer Pushraker wrote, a template an
+    update no longer accepts): their lines as they are, so that a save
+    writes them back. Left out as they used to be, the next save of
+    anything else deleted them for good."""
+    names = {str(c["name"]).lower() for c in loaded}
+    out: List[Dict[str, Any]] = []
+    for sec_name in cfg.sections():
+        if not sec_name.startswith(CUSTOM_SECTION):
+            continue
+        name = sec_name[len(CUSTOM_SECTION):].strip()
+        if not name or name.lower() in names:
+            continue
+        names.add(name.lower())
+        out.append({"name": name,
+                    "items": {k: str(v) for k, v in cfg[sec_name].items()}})
+        logging.warning("[pushraker] custom notification %s couldn't be "
+                        "loaded (a mistake in it): kept in the settings "
+                        "file as it is", name)
+    return out[:CUSTOM_MAX]
 
 
 def parse_custom(cfg: Any) -> List[Dict[str, Any]]:
@@ -950,6 +1039,11 @@ def section_lines(s: Dict[str, Any]) -> List[str]:
                  "button (kind: none|ui|camera|error|custom)")
     lines.append("buttons: " + json.dumps(
         s.get("buttons") or DEFAULT_BUTTONS, ensure_ascii=False))
+    if s.get("plugin_links"):
+        lines.append("# A plugin's web page typed in its Settings "
+                     "(plugin: address)")
+        lines.append("plugin_links: " + json.dumps(
+            s["plugin_links"], ensure_ascii=False))
     lines.append("# Templates (Jinja; \\n for a line break) and images, "
                  "where they differ from the")
     lines.append("# defaults: <notification>_title, _contents, _image "
@@ -1077,6 +1171,10 @@ def _check_scopes(d: Dict[str, Any]) -> None:
         d["secret"] = d["secret_for"] = ""
     if d["email_password"] and not d["email_password_for"]:
         d["email_password_for"] = email_scope(v)
+    # A server or account changed by hand drops the password, as a push
+    # secret's does
+    if d["email_password"] and d["email_password_for"] != email_scope(v):
+        d["email_password"] = d["email_password_for"] = ""
 
 
 class DestinationStore:
@@ -1160,6 +1258,15 @@ def parse_section(sec: Any, s: Dict[str, Any]) -> Dict[str, Any]:
         # Live Camera button (the UI link is now filled in by itself)
         s["buttons"] = {"slots": [{"kind": "none"}] * BUTTON_SLOTS,
                         "fault": {"kind": "error"}}
+    # (after the buttons' if/elif, never between them: there it turned
+    # every load without a typed plugin link into the old migration and
+    # wiped the buttons, 21 Dec)
+    if sec.get("plugin_links"):
+        try:
+            s["plugin_links"] = clean_plugin_links(
+                json.loads(sec.get("plugin_links")))
+        except (ValueError, ConfigError):
+            pass
     migrate_remote(s)
     if "timezone" in sec and "browser_timezone" not in sec:
         # Before the setting: the page saved the browser's time zone
@@ -1320,6 +1427,7 @@ class Store:
             parse_section(cfg[SECTION], s)
             legacy = parse_legacy(cfg[SECTION])
         s["custom"] = parse_custom(cfg)
+        s["custom_kept"] = custom_kept(cfg, s["custom"])
         secrets = _read_ini_or_json_section(self.secrets_path, SECRETS_SECTION)
         if self.shared is not None and not os.path.exists(
                 self.shared.settings_path) and (cfg.sections() or legacy):
@@ -1371,7 +1479,8 @@ class Store:
             secrets[HOOKS_KEY] = json.dumps(s["hooks"])
         text = _secrets_text(secrets)
         try:
-            with open(self.secrets_path, encoding="utf-8") as f:
+            with open(self.secrets_path, encoding="utf-8",
+                      errors="surrogateescape") as f:
                 old_secrets = f.read()
         except FileNotFoundError:
             old_secrets = ""
@@ -1399,8 +1508,17 @@ class Store:
             return
         tmp = path + ".tmp"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
+        # (bytes that weren't UTF-8 when read go back as they were)
+        with os.fdopen(fd, "w", encoding="utf-8",
+                       errors="surrogateescape") as f:
             f.write(text)
+            # (on the disk before it replaces the old file: a power cut
+            # otherwise could leave an empty settings file)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
         os.chmod(tmp, mode)
         try:
             st = os.stat(path)
@@ -1433,10 +1551,12 @@ def clean_hooks(raw: Any) -> List[Dict[str, str]]:
 def _read_ini_or_json_section(path: str, section: str) -> Dict[str, str]:
     """A section of an INI file, or a key of a JSON object (Moonraker's
     secrets file can be either)."""
+    # (a byte that isn't UTF-8, in a comment added by hand, say: read
+    # around it; refusing the file emptied every secret)
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8", errors="surrogateescape") as f:
             text = f.read()
-    except (OSError, UnicodeDecodeError):
+    except OSError:
         return {}
     try:
         data = json.loads(text)
@@ -1806,6 +1926,9 @@ def validate(data: Dict[str, Any], current: Dict[str, Any],
         s["system_channels"] = clean_channels(data["system_channels"])
     if "buttons" in data:
         s["buttons"] = clean_buttons(data["buttons"])
+    if "plugin_links" in data:
+        # (a backup's; the page sets them through the plugin's Settings)
+        s["plugin_links"] = clean_plugin_links(data["plugin_links"] or {})
     if "templates" in data:
         tpls = data["templates"]
         if not isinstance(tpls, dict):
@@ -1824,6 +1947,10 @@ def validate(data: Dict[str, Any], current: Dict[str, Any],
         s["templates"] = clean_templates(s["templates"], strict=True)
     if "custom" in data:
         s["custom"] = clean_custom(data["custom"], strict=True)
+    if data.get("custom_kept") == [] and "custom_kept" in data:
+        # (a reset of the custom notifications: the ones kept in the file
+        # because they couldn't be loaded go too; never set from a page)
+        s["custom_kept"] = []
     bad = topics_not_for(s)
     if bad:
         raise ConfigError("Telegram topics are IDs (numbers): change or "
@@ -1887,6 +2014,7 @@ def validate(data: Dict[str, Any], current: Dict[str, Any],
                           "only, like 192.168.1.20 or u1.home (a port goes "
                           "on the button, in Buttons/links)", "remote_host")
     derive_links(s, env)
+    s["plugin_links"] = clean_plugin_links(s.get("plugin_links") or {})
     if s["printer_url"] and not RX_PRINTER_URL.fullmatch(s["printer_url"]) \
             and not is_app_url(s["printer_url"]):
         raise ConfigError("UI link must look like http://100.64.0.1")
@@ -1918,12 +2046,16 @@ def validate(data: Dict[str, Any], current: Dict[str, Any],
     if ss is not s:
         # The system notifications' own channels: checked as a printer's
         for d in s["destinations"]:
-            if (s.get("system_channels") or {}).get(d["id"]):
-                _check_destination(d, d, ss)
+            if (s.get("system_channels") or {}).get(d["id"]) \
+                    and not d.get("problem"):
+                got = _check_destination(d, d, ss)
+                if got.get("problem"):
+                    _mark(d, got["problem"], "system_channels")
     for d in s["destinations"]:
         field = CHANNEL_FIELD.get(d["type"]) \
             if d["type"] in CHANNEL_REQUIRED else None
-        if not field:
+        # (one that's off, or has a problem already, isn't sent to)
+        if not field or not d["enabled"] or d.get("problem"):
             continue
         # Used by a notification of this printer's: its channel here;
         # only by the system notifications: theirs will do
@@ -1936,17 +2068,19 @@ def validate(data: Dict[str, Any], current: Dict[str, Any],
                           and rid not in env.rows_missing))]
         own = [r for r in users if r not in UNIVERSAL_ROWS]
         if own and not str(view(s, d).get(field) or "").strip():
-            raise _dest_error(d, f"{CHANNEL_LABEL[d['type']]} for "
-                                 f"{s['name']} is missing", field)
+            _mark(d, f"{CHANNEL_LABEL[d['type']]} for {s['name']} is "
+                     "missing", field)
+            continue
         # By a system notification: theirs, or with none set the
         # printer's (the page is shown that one, and asks for one)
         system = [r for r in users if r in UNIVERSAL_ROWS]
         theirs = str(view(ss, d).get(field) or "").strip()
         if (system or (users and not own)) and not theirs:
-            raise _dest_error(d, f"{CHANNEL_LABEL[d['type']]} for "
-                                 "System notifications is missing",
-                              "system_channels")
-    if s["enabled"] and not configured(s):
+            _mark(d, f"{CHANNEL_LABEL[d['type']]} for System "
+                     "notifications is missing", "system_channels")
+    # (with a destination that has a problem, the page says that instead)
+    if s["enabled"] and not configured(s) \
+            and not any(d.get("problem") for d in s["destinations"]):
         raise ConfigError("No destinations enabled"
                           if s["destinations"] else
                           "No destinations set up", "destinations")
@@ -2075,6 +2209,45 @@ def validate_destinations(raw: Any, current: List[Dict[str, Any]],
     return out
 
 
+def _mark(d: Dict[str, Any], message: str, field: str) -> None:
+    """A destination's problem: kept, and not sent to until fixed."""
+    d["problem"], d["problem_field"] = message, field
+
+
+def mark_problems(s: Dict[str, Any], env: Optional[Env] = None
+                  ) -> Dict[str, Any]:
+    """The stored settings with each destination's problem marked (as a
+    save would mark them): one with a problem isn't sent to."""
+    try:
+        got = validate({}, s, env)
+    except ConfigError:
+        # Another setting refused: each destination still checked on its
+        # own (a broken one is never sent to because something else is
+        # wrong too)
+        got = {"destinations": []}
+        for d in s.get("destinations") or []:
+            try:
+                got["destinations"].append(_check_destination(d, d, s))
+            except (ConfigError, KeyError, TypeError, ValueError) as e:
+                got["destinations"].append(dict(
+                    id=d.get("id"), problem=str(e),
+                    problem_field=getattr(e, "field", "") or ""))
+    marked = {d["id"]: d for d in got.get("destinations") or []}
+    for d in s.get("destinations") or []:
+        g = marked.get(d["id"]) or {}
+        for key in ("problem", "problem_field"):
+            if g.get(key):
+                d[key] = g[key]
+            else:
+                d.pop(key, None)
+        # A lookup that failed (kept across restarts): still marked
+        if d.get("lookup_failed") and not d.get("problem"):
+            d["problem"] = str(d["lookup_failed"])
+            d["problem_field"] = "telegram_chat" \
+                if d.get("type") == "telegram" else "discord_user"
+    return s
+
+
 def _dest_error(d: Dict[str, Any], message: str, field: str = "",
                 named: bool = True) -> "ConfigError":
     """An error about one destination: its name first (named); the page
@@ -2085,11 +2258,36 @@ def _dest_error(d: Dict[str, Any], message: str, field: str = "",
     return e
 
 
+def address_without_login(address: str) -> str:
+    """A server's address as typed, without a login typed into it
+    (https://me:secret@host: the password would go to pushraker.conf and
+    into backups). A password with / in it can't be told from the
+    address's path: then nothing is kept (a server's address has no @
+    of its own)."""
+    out = re.sub(r"^(\s*[A-Za-z][A-Za-z0-9+.-]*://)[^/\s]*@", r"\1",
+                 address)
+    # Still an @: after a host[:port], it's in the path or the query (kept).
+    # After anything else ("me:pa" of "me:pa/ss@host"), it ends a login
+    # whose password holds a /
+    m = re.match(r"\s*(?:[A-Za-z][A-Za-z0-9+.-]*://)?([^/\s]*)", out)
+    host = m.group(1) if m else ""
+    plain = re.fullmatch(r"(\[[0-9A-Fa-f:.]+\]|[^:@\[\]]+)(:\d{1,5})?",
+                         host) is not None
+    return "" if "@" in out and not plain else out
+
+
 def _check_destination(d: Dict[str, Any], prev: Dict[str, Any],
                        s: Dict[str, Any]) -> Dict[str, Any]:
     """One destination's settings checked, as they would be sent (on or
-    off: an empty one that's off is fine)."""
+    off: an empty one that's off is fine). One that doesn't pass is kept
+    as it is, with its problem ("problem", "problem_field"): it isn't
+    sent to until that's fixed (the page outlines the field). Control
+    characters are refused."""
     d = json.loads(json.dumps(d))
+    d.pop("problem", None)
+    d.pop("problem_field", None)
+    prev = dict(prev)
+    prev.pop("problem", None)
     field = CHANNEL_FIELD.get(d["type"])
     own = d.get(field) if field else None
     v = view(dict(s, enabled=True), d)
@@ -2097,12 +2295,41 @@ def _check_destination(d: Dict[str, Any], prev: Dict[str, Any],
     if field and not str(v.get(field) or "").strip():
         v[field] = {"topic": "unused-channel-check",
                     "email_to": "unused@example.com"}.get(field, "")
+    kept = json.loads(json.dumps(d))
     try:
         _check_view(d, v, view(dict(s, enabled=True), prev))
     except ConfigError as e:
-        if getattr(e, "dest", None):
-            raise
-        raise _dest_error(d, str(e), getattr(e, "field", ""))
+        if getattr(e, "hard", False):
+            if getattr(e, "dest", None):
+                raise
+            raise _dest_error(d, str(e), getattr(e, "field", ""))
+        d = kept
+        # Kept as typed, but never a password in a field that isn't a
+        # secret's (these go to pushraker.conf and into backups): a
+        # login inside a server's address, a webhook's address pasted
+        # into a field for a name
+        for key in ("server", "gotify_server"):
+            if isinstance(d.get(key), str) and "@" in d[key]:
+                d[key] = address_without_login(d[key])
+        for key in ("discord_mention", "discord_user", "telegram_chat",
+                    "username", "pushover_device"):
+            if isinstance(d.get(key), str) and "/webhooks/" in d[key]:
+                d[key] = ""
+        # A token or password entered for another service or server is
+        # dropped, as when it's off (never kept for a host it wasn't for)
+        for key, scope in (("secret", "secret_for"),
+                           ("email_password", "email_password_for")):
+            if d.get(key) and not v.get(key):
+                d[key], d[scope] = "", ""
+        # One typed in this save: tied to the service and server it was
+        # typed for, as on a save that passes (a later save that moves the
+        # server must never send it there)
+        if d.get("secret") and not d.get("secret_for"):
+            d["secret_for"] = secret_scope(v)
+        if d.get("email_password") and not d.get("email_password_for"):
+            d["email_password_for"] = email_scope(v)
+        d["problem"] = str(e)
+        d["problem_field"] = getattr(e, "field", "") or ""
     if field:
         # The printer's channel stays the printer's
         d[field] = own if own is not None else DEST_DEFAULTS[field]
@@ -2115,7 +2342,9 @@ def _check_view(d: Dict[str, Any], v: Dict[str, Any],
     cv: as it was saved). What it fixes goes back into d."""
     for key in DEST_STRING_FIELDS + SECRET_FIELDS:
         if RX_CONTROL.search(str(v[key])):
-            raise ConfigError(f"{key}: control characters are not allowed")
+            e = ConfigError(f"{key}: control characters are not allowed")
+            e.hard = True       # type: ignore[attr-defined]
+            raise e
     v["server"] = v["server"].rstrip("/")
     v["email_password"] = v["email_password"].strip()
     # The push secret is one field for every service (ntfy token or
@@ -2134,10 +2363,10 @@ def _check_view(d: Dict[str, Any], v: Dict[str, Any],
         if v["push_enabled"]:
             raise ConfigError(
                 "The saved token or password was entered for another "
-                "service or server. Enter the one for this one.")
+                "service or server. Enter the one for this one.", "secret")
     v["secret_for"] = scope if v["secret"] else ""
     if v["auth"] not in AUTH_MODES:
-        raise ConfigError("Invalid authentication mode")
+        raise ConfigError("Invalid authentication mode", "auth")
     validate_email(v)
     if v["webhook_enabled"]:
         try:
@@ -2148,7 +2377,7 @@ def _check_view(d: Dict[str, Any], v: Dict[str, Any],
             ok = False
         if not ok:
             raise ConfigError("Webhook URL must look like "
-                              "https://example.com/hook")
+                              "https://example.com/hook", "webhook_url")
     if not v["push_enabled"]:
         pass
     elif v["provider"] == "ntfy":
@@ -2156,21 +2385,21 @@ def _check_view(d: Dict[str, Any], v: Dict[str, Any],
             if not RX_SERVER.fullmatch(v["server"]):
                 raise ConfigError(
                     "Server must look like https://ntfy.example.com or "
-                    "http://192.168.1.10:8080 (no path)")
+                    "http://192.168.1.10:8080 (no path)", "server")
             if not RX_TOPIC.fullmatch(v["topic"]):
-                raise ConfigError("Topic: 1-64 letters, digits, - or _")
+                raise ConfigError("Topic: 1-64 letters, digits, - or _", "topic")
             if is_public(v["server"]) and len(v["topic"]) < 16:
                 raise ConfigError("On the public ntfy.sh server use a topic "
-                                  "of at least 16 characters")
+                                  "of at least 16 characters", "topic")
         if v["auth"] == "token":
             if not RX_TOKEN.fullmatch(v["secret"]):
-                raise ConfigError("Access token is missing or invalid")
+                raise ConfigError("Access token is missing or invalid", "secret")
         elif v["auth"] == "basic":
             if not RX_USER.fullmatch(v["username"]):
-                raise ConfigError("Username is missing or invalid")
+                raise ConfigError("Username is missing or invalid", "username")
             if not v["secret"] or v["secret"] != v["secret"].strip():
                 raise ConfigError("Password is missing or has leading or "
-                                  "trailing spaces")
+                                  "trailing spaces", "secret")
         if v["auth"] != "basic":
             v["username"] = ""
         if v["auth"] == "none":
@@ -2179,51 +2408,51 @@ def _check_view(d: Dict[str, Any], v: Dict[str, Any],
         if v["enabled"] or v["gotify_server"]:
             if not RX_GOTIFY_SERVER.fullmatch(v["gotify_server"]):
                 raise ConfigError("Gotify server must look like "
-                                  "https://gotify.example.com")
+                                  "https://gotify.example.com", "gotify_server")
             try:
                 urlparse(v["gotify_server"]).port
             except ValueError:
-                raise ConfigError("Gotify server: port out of range")
+                raise ConfigError("Gotify server: port out of range", "gotify_server")
         if v["enabled"] or v["secret"]:
             if not RX_GOTIFY_TOKEN.fullmatch(v["secret"]):
                 raise ConfigError("Gotify app token is missing or invalid "
                                   "(Gotify web UI > Apps > Create "
-                                  "Application)")
+                                  "Application)", "secret")
     elif v["provider"] == "telegram":
         if v["enabled"] or v["secret"]:
             if not RX_TELEGRAM_TOKEN.fullmatch(v["secret"]):
                 raise ConfigError("Telegram bot token is missing or invalid "
-                                  "(from @BotFather, like 123456789:ABC...)")
+                                  "(from @BotFather, like 123456789:ABC...)", "secret")
         if v["telegram_chat"] and \
                 not RX_TELEGRAM_CHAT.fullmatch(v["telegram_chat"]):
             raise ConfigError("Telegram chat ID: a number like 123456789 "
-                              "(or -100... for a group), or @channelname")
+                              "(or -100... for a group), or @channelname", "telegram_chat")
     elif v["provider"] == "discord":
         if v["enabled"] or v["secret"]:
             if not RX_DISCORD_WEBHOOK.fullmatch(v["secret"]):
                 raise ConfigError("Discord webhook URL is missing or invalid "
-                                  "(https://discord.com/api/webhooks/...)")
+                                  "(https://discord.com/api/webhooks/...)", "secret")
         if not RX_DISCORD_MENTION.fullmatch(v["discord_mention"]):
             raise ConfigError("Discord mention: a user ID, role:<role ID>, "
-                              "everyone or here (or empty)")
+                              "everyone or here (or empty)", "discord_mention")
     elif v["provider"] == "discord_dm":
         if v["enabled"] or v["secret"]:
             if not RX_DISCORD_TOKEN.fullmatch(v["secret"]):
                 raise ConfigError("Discord bot token is missing or invalid "
                                   "(Developer Portal > your app > Bot > "
-                                  "Reset Token)")
+                                  "Reset Token)", "secret")
         if v["discord_user"] and not RX_DISCORD_ID.fullmatch(
                 v["discord_user"]):
-            raise ConfigError("Discord user ID: digits only")
+            raise ConfigError("Discord user ID: digits only", "discord_user")
     else:
         if v["enabled"] or v["pushover_user"]:
             if not RX_PUSHOVER_KEY.fullmatch(v["pushover_user"]):
-                raise ConfigError("Pushover user key is missing or invalid")
+                raise ConfigError("Pushover user key is missing or invalid", "pushover_user")
             if not RX_PUSHOVER_KEY.fullmatch(v["secret"]):
-                raise ConfigError("Pushover API token is missing or invalid")
+                raise ConfigError("Pushover API token is missing or invalid", "secret")
         if not RX_PUSHOVER_DEVICE.fullmatch(v["pushover_device"]):
             raise ConfigError("Pushover device: up to 25 letters, digits, "
-                              "- or _")
+                              "- or _", "pushover_device")
     for key in DEST_FIELDS:
         d[key] = v[key]
 
@@ -2307,10 +2536,10 @@ def clean_templates(tpls: Dict[str, Any],
             else:
                 v = bool(v)
             if field in ("title", "contents") and strict:
-                left = engine.RX_PLACEHOLDER.search(v)
+                left = engine.placeholders(v)
                 if left:
                     raise ConfigError(f"{TEMPLATE[key][2]}: replace # in "
-                                      f"{left.group(0)} with a number")
+                                      f"{left[0]} with a number")
                 bad = engine.check(v)
                 if bad:
                     raise ConfigError(f"{TEMPLATE[key][2]}, "
@@ -2359,32 +2588,32 @@ def validate_email(s: Dict[str, Any]) -> None:
     if not s["email_enabled"]:
         return
     if s["email_security"] not in EMAIL_SECURITY:
-        raise ConfigError("Invalid email security")
+        raise ConfigError("Invalid email security", "email_security")
     if not 1 <= s["email_port"] <= 65535:
-        raise ConfigError("Email port must be 1-65535")
+        raise ConfigError("Email port must be 1-65535", "email_port")
     if not RX_HOST.fullmatch(s["email_host"]):
         raise ConfigError("SMTP server must be a host name like "
-                          "smtp.example.com")
+                          "smtp.example.com", "email_host")
     if s["email_username"] and not RX_EMAIL_USER.fullmatch(
             s["email_username"]):
-        raise ConfigError("Email username must not contain spaces")
+        raise ConfigError("Email username must not contain spaces", "email_username")
     scope = email_scope(s)
     if s["email_password"] and s.get("email_password_for", "") \
             not in ("", scope):
         s["email_password"] = ""
         raise ConfigError(
             "The saved email password was entered for another server or "
-            "account. Enter it again.")
+            "account. Enter it again.", "email_password")
     s["email_password_for"] = scope if s["email_password"] else ""
     if s["email_username"] and not s["email_password"]:
-        raise ConfigError("Email password is missing")
+        raise ConfigError("Email password is missing", "email_password")
     if not RX_EMAIL.fullmatch(s["email_from"]):
-        raise ConfigError("From must be an email address")
+        raise ConfigError("From must be an email address", "email_from")
     to = recipients(s)
     if not to or len(to) > MAX_RECIPIENTS or \
             not all(RX_EMAIL.fullmatch(a) for a in to):
         raise ConfigError(f"To: 1 to {MAX_RECIPIENTS} email addresses, "
-                          "separated by commas")
+                          "separated by commas", "email_to")
     s["email_to"] = ", ".join(to)
     if not s["email_username"]:
         s["email_password"] = ""
@@ -2514,6 +2743,27 @@ def _clean_button(raw: Any) -> Dict[str, str]:
     return out
 
 
+RX_PLUGIN_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+
+
+def clean_plugin_links(raw: Any) -> Dict[str, str]:
+    """{plugin id: an http(s) address} typed in plugins' Settings."""
+    if not isinstance(raw, dict):
+        raise ConfigError("Plugin links: a list of plugin: address")
+    out: Dict[str, str] = {}
+    for k, v in raw.items():
+        k, v = str(k), str(v or "").strip()
+        if not v:
+            continue
+        if not RX_PLUGIN_ID.fullmatch(k):
+            raise ConfigError(f"Plugin link: unknown plugin {k[:64]}")
+        if len(v) > 500 or not RX_PRINTER_URL.fullmatch(v):
+            raise ConfigError(f"{k}'s link must look like "
+                              "http://192.168.1.20:8291/")
+        out[k] = v
+    return out
+
+
 def clean_buttons(raw: Any) -> Dict[str, Any]:
     """The Buttons/links tab's settings: three slots and the fault
     button."""
@@ -2550,9 +2800,11 @@ def view(s: Dict[str, Any], d: Dict[str, Any]) -> Dict[str, Any]:
         v[CHANNEL_FIELD[d["type"]]] = ch
     kind = dest_kind(d["type"])
     v["provider"] = d["type"] if kind == "push" else "ntfy"
-    v["push_enabled"] = kind == "push" and bool(d["enabled"])
-    v["email_enabled"] = kind == "email" and bool(d["enabled"])
-    v["webhook_enabled"] = kind == "webhook" and bool(d["enabled"])
+    # (one with a problem isn't sent to until it's fixed)
+    on = bool(d["enabled"]) and not d.get("problem")
+    v["push_enabled"] = kind == "push" and on
+    v["email_enabled"] = kind == "email" and on
+    v["webhook_enabled"] = kind == "webhook" and on
     v["dest_id"], v["dest_name"] = d["id"], d["name"]
     return v
 
@@ -2700,14 +2952,14 @@ def usable(s: Dict[str, Any], env: Optional[Env] = None
     for _ in range(40):
         pb = stored_problem(out, env)
         if not pb["message"]:
-            return out, fixes, ""
+            return mark_problems(out, env), fixes, ""
         field = pb["field"]
         # Only a plain setting (a number, yes/no, text): a list or a
         # section is never replaced, so a save can't wipe it
         if not field or pb["dest"] or field not in base \
                 or not isinstance(base[field], (int, float, str, bool)) \
                 or any(f["field"] == field for f in fixes):
-            return out, fixes, pb["message"]
+            return mark_problems(out, env), fixes, pb["message"]
         was = out.get(field)
 
         def passes(value: Any) -> bool:
@@ -2715,13 +2967,13 @@ def usable(s: Dict[str, Any], env: Optional[Env] = None
                                   env)["field"] != field
         now = base[field]
         if not passes(now):
-            return out, fixes, pb["message"]
+            return mark_problems(out, env), fixes, pb["message"]
         if _plain_number(was) and _plain_number(now):
             now = _nearest(now, was, passes)
         out[field] = now
         fixes.append({"field": field, "was": was, "now": now,
                       "why": pb["message"]})
-    return out, fixes, stored_problem(out, env)["message"]
+    return mark_problems(out, env), fixes, stored_problem(out, env)["message"]
 
 
 def _plain_number(v: Any) -> bool:
@@ -2851,6 +3103,25 @@ def button(s: Dict[str, Any], b: Dict[str, str], env: Optional[Env],
     return None
 
 
+def plugin_link(s: Dict[str, Any], env: Optional[Env], plugin: str,
+                places: Optional[List[Dict[str, Any]]] = None
+                ) -> Dict[str, str]:
+    """A plugin's web page on this printer, for its Settings:
+    {"default": its own place at this printer's address (the remote
+    access IP or hostname from General, where one is set), "typed":
+    what was typed in place of it ("" none)}. Empty: no web page."""
+    places = places or [ui for ui in getattr(env, "mmu_ui", None) or []
+                        if str(ui.get("plugin") or "") == plugin]
+    if not places:
+        return {}
+    bare = dict(s, plugin_links={})
+    one = Env.__new__(Env)
+    one.__dict__.update(getattr(env, "__dict__", {}))
+    one.mmu_ui = places
+    return {"default": mmu_link(bare, one)[0],
+            "typed": str((s.get("plugin_links") or {}).get(plugin) or "")}
+
+
 def mmu_link(s: Dict[str, Any], env: Optional[Env]) -> Tuple[str, str]:
     """(url, button name) of this printer's MMU's web panel: on a port of
     its own (BMCU's 8291), or a path on the printer's web page (multiACE's
@@ -2861,15 +3132,22 @@ def mmu_link(s: Dict[str, Any], env: Optional[Env]) -> Tuple[str, str]:
         path = str(ui.get("path") or "/")
         path = path if path.startswith("/") else "/" + path
         name = str(ui.get("name") or "MMU")
+        # Typed in the plugin's Settings for this printer: as typed
+        mine = (s.get("plugin_links") or {}).get(str(ui.get("plugin") or ""))
+        if mine:
+            return (mine, name)
         if not ui.get("port"):
             # On the printer's web page
             if pu and not is_app_url(pu):
                 u = urlparse(pu)
                 return (f"{u.scheme}://{u.netloc}{path}", name)
+            own = str(getattr(env, "printer_host", "") or "")
+            if own:
+                return (f"http://{_host_in_url(own)}{path}", name)
             continue
         host = (s.get("remote_host") or "").strip() or (
             urlparse(pu).hostname if pu and not is_app_url(pu) else "") \
-            or ""
+            or str(getattr(env, "printer_host", "") or "")
         try:
             port = int(ui.get("port") or 0)
         except (TypeError, ValueError):
@@ -3077,7 +3355,7 @@ RESET_SECTIONS: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...]]] = {
                "upcoming_pause_layers",
                "report_interval", "dryer_humidity", "update_times",
                "update_days", "update_notify", "update_ignore"), ()),
-    "custom": (("custom",), ()),
+    "custom": (("custom", "custom_kept"), ()),
     # The Buttons/links tab
     "buttons": (("buttons", "printer_url", "live_camera"), ()),
 }
@@ -3144,7 +3422,8 @@ def part_keys(s: Dict[str, Any], part: str) -> List[str]:
     if part == "buttons":
         return list(RESET_SECTIONS["buttons"][0])
     taken = set(RESET_SECTIONS["stock"][0]) | set(
-        RESET_SECTIONS["buttons"][0]) | {"custom", "destinations", "hooks"}
+        RESET_SECTIONS["buttons"][0]) | {"custom", "custom_kept",
+                                         "destinations", "hooks"}
     return [k for k in s if k not in taken]
 
 
@@ -3352,6 +3631,18 @@ def backup_file_name(printers: List[Dict[str, Any]], day: str) -> str:
 
 
 def backup_read(data: Any) -> Dict[str, Any]:
+    """_backup_read, a file that isn't shaped like a backup said as that
+    (a number where a list belongs was a TypeError, unexplained)."""
+    try:
+        return _backup_read(data)
+    except ConfigError:
+        raise
+    except (TypeError, ValueError, OverflowError, AttributeError,
+            KeyError, IndexError):
+        raise ConfigError("The backup is damaged") from None
+
+
+def _backup_read(data: Any) -> Dict[str, Any]:
     """Any backup file as format 2: its printers (name, model, parts,
     settings) and destinations (None: not in it). A format 1 file is one
     printer with every part, its destinations alongside."""
@@ -3455,13 +3746,19 @@ def _backup_own(own: Any) -> Optional[Dict[str, Any]]:
             for x in v if isinstance(v, list) else []:
                 if isinstance(x, dict) and isinstance(x.get("id"), str):
                     y = {k: x[k] for k in (
-                        "id", "name", "kind", "version", "source")
+                        "id", "name", "kind", "version", "source", "build")
                         if isinstance(x.get(k), str)}
                     y.setdefault("name", y["id"])
                     for k in ("third_party", "uploaded", "custom", "held"):
                         y[k] = bool(x.get(k))
                     y["auto"] = x.get("auto") if isinstance(
                         x.get("auto"), bool) else None
+                    # its own settings: yes/no and plain values only
+                    if isinstance(x.get("options"), dict):
+                        y["options"] = {
+                            str(k): v for k, v in x["options"].items()
+                            if isinstance(k, str) and isinstance(
+                                v, (bool, int, float, str))}
                     for k in ("on", "known"):
                         y[k] = strs(x[k]) if isinstance(x.get(k), list) \
                             else None
@@ -3487,7 +3784,8 @@ def backup(s: Dict[str, Any], version: str, created: str,
     out = json.loads(json.dumps(s))
     out.pop("hooks", None)
     for d in out.get("destinations") or []:
-        for key in SECRET_FIELDS + SECRET_SCOPES:
+        for key in SECRET_FIELDS + SECRET_SCOPES + (
+                "problem", "problem_field", "lookup_failed"):
             d.pop(key, None)
     if not out.get("camera_none"):
         out.pop("camera_none", None)
@@ -3761,7 +4059,9 @@ def backup_targets(s: Dict[str, Any]) -> Dict[str, Any]:
     on = dict(s, enabled=True)
     pv = [v for v in (view(on, dict(d, enabled=True))
                       for d in s.get("destinations") or []
-                      if dest_kind(d["type"]) == "push")
+                      if dest_kind(d["type"]) == "push"
+                      # (one with a problem isn't sent to until fixed)
+                      and not d.get("problem"))
           if push_configured(v)]
     # The first push destination that can carry a file, else the first
     v = next((v for v in pv if not BACKUP_PUSH.get(v["provider"], "x")),
@@ -3772,7 +4072,8 @@ def backup_targets(s: Dict[str, Any]) -> Dict[str, Any]:
         label, dest = v["dest_name"], v["dest_id"]
         push = BACKUP_PUSH.get(v["provider"], "This service can't send files")
     ev = [view(on, d) for d in s.get("destinations") or []
-          if d["type"] == "email" and d["email_host"] and d["email_from"]]
+          if d["type"] == "email" and d["email_host"] and d["email_from"]
+          and not d.get("problem")]
     return {"push": push, "push_label": label, "push_dest": dest,
             "email": "" if ev else "Set up an email destination first",
             "email_dest": ev[0]["dest_id"] if ev else "",
@@ -4228,13 +4529,27 @@ def dest_lookups(s: Dict[str, Any]) -> List[str]:
     Telegram chat, the Discord bot's owner. Lines for the user."""
     lines = []
     for d in s.get("destinations") or []:
-        if not d["enabled"] or d["type"] not in ("telegram", "discord_dm"):
+        # (one whose lookup failed before: tried again)
+        if not d["enabled"] or (d.get("problem")
+                                and not d.get("lookup_failed")) \
+                or d["type"] not in ("telegram", "discord_dm"):
             continue
-        v = view(s, d)
+        v = view(s, {k: x for k, x in d.items()
+                     if k not in ("problem", "problem_field")})
         try:
             line = telegram_find_chat(v) or discord_find_user(v)
         except ConfigError as e:
-            raise _dest_error(d, str(e))
+            # Saved as it is, marked (kept across restarts: lookup_failed),
+            # and looked up again before each notification until found
+            msg = str(e)
+            _mark(d, msg, getattr(e, "field", "") or (
+                "telegram_chat" if d["type"] == "telegram"
+                else "discord_user"))
+            d["lookup_failed"] = msg
+            continue
+        d["lookup_failed"] = ""
+        d.pop("problem", None)
+        d.pop("problem_field", None)
         d["telegram_chat"], d["discord_user"] = v["telegram_chat"], \
             v["discord_user"]
         if line:

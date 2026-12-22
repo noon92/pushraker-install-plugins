@@ -175,6 +175,21 @@ async def probe_moonraker(session: aiohttp.ClientSession, address: str,
         except Exception:
             pass
         out.update(identify(objects))
+        # A camera that's RTSP only (Moonraker's webcams): the FFmpeg
+        # plugin is offered with the rest
+        try:
+            async with session.get(base + "/server/webcams/list",
+                                   headers=headers, timeout=to) as r:
+                cams = (((await r.json(content_type=None)) or {})
+                        .get("result") or {}).get("webcams") or []
+            if any(str(c.get("stream_url") or "").lower().startswith("rtsp")
+                   and not str(c.get("snapshot_url") or "")
+                   for c in cams if isinstance(c, dict)):
+                objects = list(objects) + ["rtsp_camera"]
+        except Exception:
+            pass
+        # Onboarding's question about the plugins for its hardware
+        out["plugins"] = extensions.REGISTRY.suggestions(objects, False)
         man = extensions.REGISTRY.manifest(out["harness"]) \
             if out.get("harness") else None
         if man and man.get("model_by"):
@@ -251,6 +266,49 @@ def _cert_names(der: bytes) -> List[str]:
             if n < 0x80:
                 out.append(der[j + 2:j + 2 + n].decode("utf-8", "replace"))
         i = j
+
+
+async def has_folder(session: aiohttp.ClientSession, base: str,
+                     path: str, headers: Optional[Dict[str, str]] = None,
+                     timeout: float = PROBE_TIMEOUT) -> bool:
+    """Whether Moonraker at base has this folder (config/helixscreen:
+    HelixScreen is on the printer's screen)."""
+    try:
+        async with session.get(
+                base + "/server/files/directory?path=" + path,
+                headers=headers,
+                timeout=aiohttp.ClientTimeout(total=timeout)) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+async def macros_present(session: aiohttp.ClientSession, base: str,
+                         headers: Optional[Dict[str, str]] = None,
+                         timeout: float = PROBE_TIMEOUT) -> bool:
+    """Whether Klipper at base already has Pushraker's macros (paxx's U1
+    firmware brings them; or added before): then adding a printer doesn't
+    ask about them. Not when what's there is what removing them left (the
+    stub file, Klipper not restarted since). False when unsure."""
+    from .. import macros
+    try:
+        async with session.get(
+                base + "/printer/objects/list", headers=headers,
+                timeout=aiohttp.ClientTimeout(total=timeout)) as r:
+            if r.status != 200:
+                return False
+            objs = ((await r.json()).get("result") or {}).get("objects") or []
+        if macros.MACRO_OBJECT not in objs:
+            return False
+        async with session.get(
+                base + "/server/files/config/" + macros.MACRO_FILE,
+                headers=headers,
+                timeout=aiohttp.ClientTimeout(total=timeout)) as r:
+            if r.status == 200 and macros.is_stub(await r.text()):
+                return False
+        return True
+    except Exception:
+        return False
 
 
 async def probe_bambu(session: Any, address: str,
@@ -489,7 +547,15 @@ async def scan(session: aiohttp.ClientSession, network: str,
         elif ip not in by_ip and entry["serial"]:
             found.append(entry)
             say(f"Found {entry['model']} (announced) at {ip}")
-    found.sort(key=lambda r: ipaddress.ip_address(r["address"]))
+    def order(r: Dict[str, Any]) -> Tuple[int, int]:
+        # (an IPv6 address among IPv4 ones can't be compared: by kind,
+        # then address; one that isn't an address at all, last)
+        try:
+            ip = ipaddress.ip_address(r["address"])
+            return (ip.version, int(ip))
+        except ValueError:
+            return (9, 0)
+    found.sort(key=order)
     say(f"Done: {len(found)} found")
     return found
 

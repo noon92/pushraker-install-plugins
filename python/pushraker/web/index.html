@@ -62,8 +62,9 @@
         .pr-actions .btn { padding: 8px 6px; font-size: 11px; }
     }
     /* Save and Send Test progress: a popup like Firmware Config's */
-    .pr-run .pr-modal-box { max-width: 720px; border-radius: 12px; padding: 24px; max-height: 80vh; display: flex; flex-direction: column; }
+    .pr-run .pr-modal-box { max-width: 720px; border-radius: 12px; padding: 24px; max-height: calc(100vh - 40px); max-height: calc(100dvh - 40px); display: flex; flex-direction: column; overflow-y: auto; }
     .pr-run h3 { font-size: 18px; margin-bottom: 16px; }
+    .pr-run .pr-console { flex-shrink: 0; }
     .pr-run-msg { color: var(--text); margin-bottom: 16px; font-size: 14px; }
     .pr-run-msg.ok { color: var(--success); }
     .pr-run-msg.err { color: var(--error); }
@@ -72,12 +73,20 @@
     .pr-console .ok { color: var(--success); }
     .pr-run .btn { padding: 10px 20px; font-size: 14px; }
     .pr-error { color: var(--error); font-size: 13px; margin: 8px 0; font-weight: 500; scroll-margin-bottom: 90px; }
-    .pr-modal { position: fixed; inset: 0; background: rgba(0,0,0,0.7); display: none; align-items: center; justify-content: center; z-index: 10; padding: 20px; }
+    .pr-modal { position: fixed; inset: 0; background: rgba(0,0,0,0.7); display: none; align-items: center; justify-content: center; z-index: 10; padding: 20px; overflow-y: auto; overscroll-behavior: contain; }
     .pr-modal.open { display: flex; }
-    .pr-modal-box { background: var(--card); border-radius: 8px; padding: 20px; max-width: 480px; width: 100%; }
+    /* Every window scrolls inside itself (a long Restore on a phone);
+       the page behind it stays put */
+    .pr-modal-box { background: var(--card); border-radius: 8px; padding: 20px; max-width: 480px; width: 100%; max-height: calc(100vh - 40px); max-height: calc(100dvh - 40px); overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
+    /* Every modal scrolls, never the page behind it (phones: iPhone SE) */
+    html:has(.pr-modal.open), body:has(.pr-modal.open) { overflow: hidden; overscroll-behavior: none; }
     .pr-modal-box h3 { color: #fff; margin-bottom: 12px; font-size: 16px; }
     .pr-modal-box p { white-space: pre-wrap; margin-bottom: 20px; font-size: 14px; line-height: 1.5; }
     .pr-modal-box .pr-buttons { display: flex; gap: 10px; justify-content: flex-end; }
+    .sw-list { display: flex; flex-direction: column; gap: 10px; font-size: 14px; line-height: 1.45; margin-bottom: 20px; }
+    .sw-title { color: #fff; font-weight: 600; }
+    .sw-note { color: var(--muted); font-size: 13px; }
+    .sw-end { color: #ef9a9a; margin-top: 4px; }
     .pr-discard h3 { font-size: 18px; }
     .pr-discard p { font-size: 15px; }
     .pr-discard .btn { font-size: 14px; min-height: 38px; padding: 8px 16px; }
@@ -141,7 +150,7 @@
     .px-row .btn { flex: 0 0 auto; }
     .px-act { flex: 0 0 auto; text-align: center; }
     .px-pair { flex: 0 0 auto; display: flex; gap: 6px; align-items: center; }
-    /* An installed plugin: green when it's installed on a printer, red
+    /* An installed plugin: green when it's added to a printer, red
        when on none */
     .px-dot { flex: 0 0 auto; width: 10px; height: 10px; border-radius: 50%; background: var(--error); margin-right: 2px; }
     .px-dot.on { background: var(--success); }
@@ -150,11 +159,12 @@
     .px-gear-btns { display: flex; gap: 6px; }
     .px-gear-btns .btn { padding: 5px 10px; font-size: 13px; }
     .px-hx-models { display: block; color: var(--muted); font-size: 12px; margin-top: 3px; }
+    /* Under the harness list: the printers supported out of the box */
+    details.px-more { margin-top: 10px; } details.px-more > summary { cursor: pointer; color: var(--accent); font-size: 13px; padding: 6px 0; }
     .px-gear-list small { color: var(--muted); }
     .px-st { font-size: 12px; line-height: 1.25; color: var(--muted); text-align: right; white-space: pre-line; }
     /* Many printers: the list scrolls, the box stays within the screen */
     .px-gear-list { max-height: 50vh; overflow-y: auto; }
-    .pr-discard .pr-modal-box { max-height: 90vh; overflow-y: auto; }
     .px-st.ok { color: var(--success); }
     .px-st.up { color: var(--warning); }
     .px-gear-acts { display: flex; gap: 8px; margin-top: 12px; }
@@ -167,6 +177,10 @@
     /* Plugins / Harnesses: subheadings under the page's heading */
     .nt-section.px-sub { font-size: 14px; margin-top: 22px; }
     .px-gear-rm { margin-top: 14px; font-size: 13px; }
+    .px-link { grid-column: 1 / -1; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+    .px-link a { cursor: pointer; }
+    .px-link label { display: flex; flex-direction: column; gap: 4px; color: var(--text); }
+    .px-link input { font-size: 13px; }
     /* Third-party: the address, Add and Upload on one line, phones too */
     .px-add-row { display: flex; flex-wrap: nowrap; gap: 6px; align-items: center; }
     .px-add-row .nt-input { flex: 1 1 auto; min-width: 0; width: auto; }
@@ -230,6 +244,9 @@
         .tb-nav.open::before { content: ''; position: fixed; inset: 0; z-index: -1; background: rgba(0,0,0,.5); }
     }
     .bk-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    /* (hidden means hidden: display:flex above would show it) */
+    .bk-row[hidden] { display: none; }
+    .ab-file { margin-top: 8px; }
     .bk-send-wrap { position: relative; }
     .nt-fill-menu.bk-menu { right: auto; min-width: 260px; top: auto; bottom: calc(100% + 4px); z-index: 20; }
     .bk-status { font-size: 13px; color: #8bc34a; }
@@ -281,7 +298,6 @@
     }
     .rs-one { display: flex; flex-direction: column; gap: 10px; }
     .rs-off { opacity: .35; }
-    #rs-modal .pr-modal-box { max-height: 92vh; overflow-y: auto; }
     .bk-done-url { display: block; margin-top: 6px; font-size: 16px; font-weight: 600; overflow-wrap: anywhere; color: var(--accent); }
     .pr-objhead { display: flex; align-items: center; gap: 6px; }
     .pr-mode { margin-left: auto; display: inline-flex; border: 1px solid #555; border-radius: 6px; overflow: hidden; }
@@ -410,6 +426,7 @@
     tr.nt-chg td:first-child { box-shadow: inset 3px 0 0 var(--accent); }
     .nt-field .nt-hint a { color: var(--accent); }
     .pr-off-all a { color: var(--accent); margin-left: 8px; cursor: pointer; }
+    .pr-dest-bad a { margin-left: 0; }
     /* Destinations: one removed is struck out until saved */
     .tb-tab.ds-gone { text-decoration: line-through; opacity: .6; }
     .tb-tab.ds-add { color: var(--accent); }
@@ -498,7 +515,7 @@
        tied to the name's last word so the two wrap together */
     .nt-x-m { display: none; }
     .nt-nw { white-space: nowrap; }
-    .pr-data .pr-modal-box { max-width: min(1600px, 96vw); border-radius: 12px; padding: 20px 24px; max-height: 94vh; overflow-y: auto; overscroll-behavior: contain; }
+    .pr-data .pr-modal-box { max-width: min(1600px, 96vw); border-radius: 12px; padding: 20px 24px; overflow-y: auto; overscroll-behavior: contain; }
     .pr-data, .pr-data .cm-scroller { overscroll-behavior: contain; }
     body.pr-locked { overflow: hidden; }
     .pr-data-grid { grid-template-columns: minmax(0, 1.7fr) minmax(0, 1fr) !important; }
@@ -553,6 +570,7 @@
     .nt-x:hover { border-color: var(--error); background: rgba(229,115,115,.12); }
     .nt-crow code { font-size: 11px; }
     .nt-add td { padding-top: 10px; }
+    .nt-add .nt-data-btn { margin: 0 6px 6px 0; }   /* apart, also when they wrap */
     tr.nt-topic-bad, tr.nt-bad { outline: 2px solid var(--error); outline-offset: -2px; }
     input.nt-bad, select.nt-bad, input.nt-live-bad, select.nt-live-bad { outline: 2px solid var(--error); }
     .nt-live-msg { color: var(--error); font-size: 12px; margin-left: 8px; }
@@ -777,7 +795,7 @@
     .hi-pages { display: flex; gap: 6px; justify-content: center; margin-top: 14px; flex-wrap: wrap; }
     .hi-pages button { min-width: 34px; }
     .hi-empty { color: var(--muted); font-size: 14px; padding: 20px 0; }
-    #hi-modal .pr-modal-box { max-width: 640px; max-height: 92vh; overflow: auto; padding: 0; }
+    #hi-modal .pr-modal-box { max-width: 640px; overflow: auto; padding: 0; }
     .hi-hd { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--item); font-size: 13px; color: var(--muted); }
     .hi-x { background: none; border: 0; color: var(--muted); font-size: 18px; cursor: pointer; }
     .hi-as { display: flex; gap: 6px; flex-wrap: wrap; padding: 12px 16px 0; font-size: 12px; color: var(--muted); align-items: center; }
@@ -811,8 +829,28 @@
     .hi-sec td { padding: 6px; border-bottom: 1px solid #353535; vertical-align: top; overflow-wrap: anywhere; }
     .hi-ok { color: var(--success); } .hi-er { color: var(--error); }
     .hi-recv td:first-child { color: var(--muted); width: 1%; white-space: nowrap; }
+    .hi-recv td:last-child { white-space: pre-line; }   /* a message's own lines */
     .hi-log { font-family: ui-monospace, Menlo, monospace; font-size: 11px; color: var(--muted); background: #222; border-radius: 6px; padding: 8px 10px; margin-top: 8px; line-height: 1.5; white-space: pre-wrap; }
     @media (max-width: 700px) { .hi-grid { grid-template-columns: repeat(2, 1fr); gap: 10px; } }
+    /* One height throughout: every button, and every text box and
+       drop-down (tests/test_settings_page.py measures them on each tab).
+       Not the small marks inside a line of text: the ? of a tip, the ✕ of
+       a row, a link-sized Edit (.nt-mini). Last in the sheet and
+       !important, so a rule further up for one place can't make that
+       place's buttons shorter again (Add custom notification and Import
+       were 25 px, the Plugins page's Add and Upload 26, drop-downs inside
+       a notification's row 23 and 28) */
+    .btn:not(.nt-mini), .st-btn { min-height: 36px !important; height: auto !important; box-sizing: border-box; }
+    input.nt-input:not([type=checkbox]):not([type=radio]):not([type=file]), select.nt-input { height: 36px !important; box-sizing: border-box !important; }
+    .btn:not(.nt-mini) { white-space: nowrap; }   /* (two lines would be a taller button) */
+    /* ...and on one line they sit level: by their middles, not by the
+       baseline of their text, which an emoji in one of two buttons moves
+       (Import sat 1 px below Add custom notification) */
+    .btn, .st-btn, input.nt-input, select.nt-input { vertical-align: middle !important; }
+    /* Two fields side by side stay level when one's label takes two
+       lines: the shorter label grows, so the fields start together */
+    #nt-filament > .nt-field:not(.nt-wide) { display: flex; flex-direction: column; }
+    #nt-filament > .nt-field:not(.nt-wide) > label[for] { flex: 1 0 auto; }
 </style>
 </head>
 <body>
@@ -1314,11 +1352,14 @@
             <li><b>The printer's state:</b> every Klipper value, versions, print history, system info</li>
             <li><b>Pushraker's settings</b></li>
             <li><b>Notification history, including photos</b></li>
-            <li id="ab-per-printer" hidden><b>Every printer's, one file each:</b> delete any you don't want to share</li>
+            <li><b>Memory use</b></li>
+            <li id="ab-per-printer" hidden><b>A separate file for each printer,</b> so you can leave one out</li>
         </ul>
         <p class="ab-p">Removed: passwords, keys and tokens; IP, MAC and e-mail addresses; phone and card numbers; notification and server addresses; Wi-Fi names, serial numbers and user names.</p>
         <p class="ab-p bk-red">⚠️ May still contain identifying information.</p>
-        <div class="bk-row"><button type="button" class="btn btn-secondary" id="ab-diag">Download diagnostics</button><button type="button" class="btn btn-secondary" id="ab-share" style="display:none">Share…</button><span class="bk-status" id="ab-status"></span><progress id="ab-bar" max="100" value="0" style="display:none"></progress><a href="#" id="ab-cancel" style="display:none;color:#e05050;font-size:14px">Cancel</a></div>
+        <p class="ab-p">Runs in the background. When it's ready, its link is sent and shown here, for 24 hours.</p>
+        <div class="bk-row"><button type="button" class="btn btn-secondary" id="ab-diag">Download diagnostics</button><span class="bk-status" id="ab-status"></span><progress id="ab-bar" max="100" value="0" style="display:none"></progress><a href="#" id="ab-cancel" style="display:none;color:#e05050;font-size:14px">Cancel</a></div>
+        <div class="bk-row ab-file" id="ab-file" hidden><a id="ab-file-link" href="#" download>Download</a><span class="nt-dim" id="ab-file-meta"></span><button type="button" class="btn btn-secondary" id="ab-share" hidden>Share…</button><button type="button" class="btn btn-secondary" id="ab-file-del">Delete</button></div>
         <div class="ab-fail" id="ab-fail" style="display:none"></div>
         <p class="ab-p" style="margin-top:10px"><a href="https://github.com/noon92/pushraker/blob/main/docs/adding-support.md" target="_blank" rel="noopener">Adding support for your printer</a></p>
     </div>
@@ -1334,6 +1375,7 @@
         <div class="nt-hook-msg" id="px-msg"></div>
         <div class="nt-section px-sub">Harnesses</div>
         <div id="hx-list"></div>
+        <details class="px-more" id="hx-more"><summary></summary><div id="hx-other"></div></details>
     </div>
     </div>
 </div>
@@ -1343,6 +1385,7 @@
 <div class="nt-public" id="nt-stored-error" style="display:none; margin: 0 0 12px"></div>
 <div class="pr-actions">
     <div class="pr-off-all" id="pr-off-all" style="display:none"><span id="pr-off-text">Notifications are disabled</span><a id="pr-enable" role="button" tabindex="0">Enable</a></div>
+    <div class="pr-off-all pr-dest-bad" id="pr-dest-bad" style="display:none"></div>
     <div class="pr-unsaved" id="pr-unsaved" style="display:none">Unsaved changes</div>
     <span class="pr-save-wrap">
         <button type="button" class="btn btn-save" id="pr-save">Save &amp; Apply</button>
@@ -1423,20 +1466,6 @@
         <div class="pr-buttons">
             <button type="button" class="btn btn-discard" id="rs-yes" disabled>Reset</button>
             <button type="button" class="btn btn-secondary" id="rs-no">Cancel</button>
-        </div>
-    </div>
-</div>
-
-<div class="pr-modal bk-modal" id="bk-modal" role="alertdialog" aria-labelledby="bk-title">
-    <div class="pr-modal-box">
-        <h3 id="bk-title">Restore this backup?</h3>
-        <div class="bk-file" id="bk-in-file"></div>
-        <ul class="bk-list" id="bk-in-list"></ul>
-        <div id="bk-map"></div>
-        <p class="bk-red" id="bk-in-red"></p>
-        <div class="pr-buttons">
-            <button type="button" class="btn btn-save" id="bk-yes">Restore</button>
-            <button type="button" class="btn btn-secondary" id="bk-no">Cancel</button>
         </div>
     </div>
 </div>
@@ -1634,6 +1663,301 @@
 </div>
 </div>
 
+<!--onboard-->
+<script>
+// Onboarding a printer (docs/design.md): whenever a printer is added
+// (Add printer, Restore before the first printer, Restore's Create new
+// printer, a new install on the printer), the same questions, all asked
+// before anything is done, in one order: the picture macros, each plugin
+// for hardware it has, HelixScreen. Then it's added and everything said
+// yes to is done in one console run, under its name. One copy: the host
+// puts this block into standalone's home page too.
+window.Onboard = {
+    DOCS: 'https://github.com/noon92/pushraker/blob/main/docs/',
+    esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); },
+    // info: {name, model, macros: false to skip the question,
+    // plugins: [{id, name, installed}], helixscreen: its screen has
+    // HelixScreen}. ask(title, html, yesText): the page's question box,
+    // true for yes. Answers: {macros, plugins: [ids], helixscreen}
+    async ask(info, ask) {
+        const e = s => this.esc(s), title = 'Adding printer ' + info.name;
+        const out = { macros: false, plugins: [], helixscreen: false };
+        if (info.macros !== false)
+            out.macros = await ask(title, `${e(info.model || 'This printer')} requires added macros to take a picture of completed or cancelled prints. Printer may restart. <a href="${this.DOCS}guide.md#print-end-macros" target="_blank" rel="noopener">Learn more</a>`, 'Add macros');
+        for (const x of info.plugins || [])
+            if (await ask(title, `${e(info.name)} has hardware the ${e(x.name)} plugin supports. ${x.installed ? 'Add the plugin to this printer?' : 'Install the plugin?'} <a href="${this.DOCS}plugins.md" target="_blank" rel="noopener">Learn more</a>`, x.installed ? 'Add plugin' : 'Install plugin'))
+                out.plugins.push(x.id);
+        if (info.helixscreen)
+            out.helixscreen = await ask(title, `${e(info.name)} has HelixScreen. Add Pushraker's settings to its screen (a Notifications page and a home tile)? <a href="${this.DOCS}plugins.md#helixscreen" target="_blank" rel="noopener">Learn more</a>`, 'Add to screen');
+        return out;
+    },
+    async post(url, body) {
+        const r = await fetch(url, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok || d.error) throw new Error((d.error && (d.error.message || d.error)) || ('HTTP ' + r.status));
+        return d.result || d;
+    },
+    // Standalone: what's at a printer's address, for the questions (a
+    // printer that can't be reached yet: only the macros are asked)
+    async look(body) {
+        if (body.kind === 'bambu') return { macros: false };
+        try {
+            const r = await this.post('/api/probe', { address: body.address });
+            // (macros already on the printer: not asked)
+            return Object.assign({ plugins: r.plugins || [], helixscreen: !!r.helixscreen }, r.macros_present ? { macros: false } : {});
+        } catch (e) { return {}; }
+    },
+    // Standalone, a list of printers to add (Restore): each one looked
+    // at and asked about, then all added in one job. lines(list): the
+    // console as it goes. The job's report: [{name, ok, id, error,
+    // macros, errors}]
+    async add(bodies, ask, lines) {
+        const todo = [];
+        for (const b of bodies) {
+            const a = await this.ask(Object.assign({ name: b.name, model: b.model }, await this.look(b)), ask);
+            todo.push(Object.assign({}, b, a));
+        }
+        if (!todo.length) return [];
+        const d = await this.post('/api/apply', { printers: todo });
+        for (let n = 0; ; n++) {
+            if (n > 600) throw new Error('adding took too long');
+            await new Promise(res => setTimeout(res, 700));
+            const j = await (await fetch(`/api/jobs/${d.job}`, { credentials: 'same-origin' })).json();
+            if (lines) lines(j.lines || []);
+            if (j.done) {
+                if (j.error) throw new Error(j.error);
+                return j.result || [];
+            }
+        }
+    }
+};
+// A plugin's Settings, under each printer it's added to: its web page
+// there (button 3's Automatic). "Web UI: <link> (default) · Edit"; Edit
+// makes it a box (Back to default). link: {default, typed} from the
+// server; was: a change waiting for Save & Apply (undefined: none).
+// value(): the link wanted ("" the default), or undefined: unchanged.
+window.PluginLink = function (link, was) {
+    const E = Onboard.esc;
+    const row = document.createElement('div');
+    row.className = 'px-link';
+    let typed = was !== undefined ? was : (link.typed || ''), editing = false, input = null;
+    const draw = () => {
+        if (editing) {
+            row.innerHTML = `<label>Web UI link<input type="text" spellcheck="false" autocomplete="off"></label>`
+                + `<span>Default: ${E(link.default || 'none found')}. <a role="button" tabindex="0">Back to default</a></span>`;
+            input = row.querySelector('input');
+            input.value = typed || link.default || '';
+            input.oninput = () => { typed = input.value.trim() === (link.default || '') ? '' : input.value.trim(); };
+            row.querySelector('a').onclick = () => { typed = ''; input.value = link.default || ''; };
+            input.focus();
+            return;
+        }
+        row.innerHTML = `Web UI: ${E(typed || link.default || 'none found')} (${typed ? 'yours' : 'default'}) · <a role="button" tabindex="0">Edit</a>`
+            + (typed ? ' · <a role="button" tabindex="0">Default</a>' : '');
+        const a = row.querySelectorAll('a');
+        a[0].onclick = () => { editing = true; draw(); };
+        if (a[1]) a[1].onclick = () => { typed = ''; draw(); };
+    };
+    draw();
+    return { el: row, value: () => typed === (link.typed || '') ? undefined : typed };
+};
+// "Restore this backup?" (one copy: the host puts it into standalone's
+// home page too, for a Restore before any printer is added). rd: the
+// backup as read; file: its name; ctx: {sa: standalone, here: [{id,
+// name, model}] the printers here, addrHere: this install's address,
+// canAdv: this computer's routes can be advertised, countdown: seconds
+// before Restore works, part: k => a part's name, own: General's
+// line}. Every printer that can be added again starts at Create new
+// printer when none is here. Resolves {want, chosen}, or null: Cancel
+// Save & Apply's one confirmation (decided 21 Dec, mock-up A): each kind
+// of change that can't be taken back under its own heading, its names
+// comma-separated, a short line on what goes with it, then "This cannot
+// be undone." groups: [{title, names, note, extra}]; kinds with nothing
+// queued are left out by the caller
+window.SaveWarn = {
+    box(groups) {
+        const wrap = document.createElement('div');
+        wrap.className = 'sw-list';
+        for (const g of groups) {
+            const d = document.createElement('div');
+            d.className = 'sw-group';
+            const t = document.createElement('div');
+            t.className = 'sw-title';
+            t.textContent = g.title;
+            const n = document.createElement('div');
+            n.textContent = g.names.join(', ');
+            d.append(t, n);
+            if (g.note) { const x = document.createElement('div'); x.className = 'sw-note'; x.textContent = g.note; d.append(x); }
+            if (g.extra) d.append(g.extra);
+            wrap.append(d);
+        }
+        const end = document.createElement('div');
+        end.className = 'sw-end';
+        end.textContent = 'This cannot be undone.';
+        wrap.append(end);
+        return wrap;
+    },
+    plural: (xs, one, many) => xs.length > 1 ? many : one
+};
+window.Restore = {
+    PARTS: { general: 'General settings', buttons: 'Buttons/links', stock: 'Stock notifications', custom: 'Custom notifications' },
+    OWN: 'Notification history size, debug logging, update checks, System notifications',
+    open(rd, file, ctx) {
+        ctx = Object.assign({ part: k => this.PARTS[k] || k, own: this.OWN }, ctx);
+        const esc = s => Onboard.esc(s);
+        let m = document.getElementById('bk-modal');
+        if (!m) {
+            m = document.createElement('div');
+            m.className = 'pr-modal bk-modal';
+            m.id = 'bk-modal';
+            m.setAttribute('role', 'alertdialog');
+            m.setAttribute('aria-labelledby', 'bk-title');
+            m.innerHTML = '<div class="pr-modal-box"><h3 id="bk-title">Restore this backup?</h3><div class="bk-file" id="bk-in-file"></div><ul class="bk-list" id="bk-in-list"></ul><div id="bk-map"></div><p class="bk-red" id="bk-in-red"></p><div class="pr-buttons"><button type="button" class="btn btn-save" id="bk-yes">Restore</button><button type="button" class="btn btn-secondary" id="bk-no">Cancel</button></div></div>';
+            document.body.append(m);
+        }
+        const el = id => document.getElementById(id);
+        const map = el('bk-map');
+        const here = ctx.here || [], sa = !!ctx.sa;
+        let when = '';
+        try { when = rd.created ? new Date(rd.created).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : ''; } catch (e) { when = ''; }
+        el('bk-in-file').textContent = '📄 ' + file;
+        el('bk-in-list').innerHTML = (when || rd.version) ? `<li>${[when, rd.version ? 'Pushraker ' + rd.version.split('+')[0] : ''].filter(Boolean).map(esc).join(', ')}</li>` : '';
+        const lc = x => String(x || '').toLowerCase();
+        const makeable = p => sa && p.address && (p.connector !== 'bambu' || p.serial);
+        // Onto which printer here: the one of the same name; else the only
+        // one of the same model; else, one printer each side, that one.
+        // None here: each added again
+        const named = new Set(rd.printers.map(p => (here.find(h => lc(h.name) === lc(p.name)) || {}).id).filter(x => x !== undefined));
+        const pick = (p, n) => {
+            if (!here.length) return makeable(p) ? '+' : null;
+            const byName = here.find(h => lc(h.name) === lc(p.name));
+            if (byName) return byName.id;
+            const same = here.filter(h => h.model && lc(h.model) === lc(p.model) && !named.has(h.id));
+            if (same.length === 1 && rd.printers.filter(x => lc(x.model) === lc(p.model)).length === 1) return same[0].id;
+            return n === 1 && here.length === 1 ? here[0].id : null;
+        };
+        // A printer here, in full: its model where its name is only the
+        // model's short form ("U1": "Snapmaker U1")
+        const full = x => x.model && lc(x.model) !== lc(x.name) && lc(x.model).endsWith(lc(x.name)) ? x.model : x.name;
+        const own = rd.pushraker || {};
+        const hasOwn = ['history', 'logging', 'updates', 'system'].some(k => own[k]);
+        // Standalone's own: only restored onto a standalone
+        const hasAddr = sa && !!own.address, hasTs = sa && !!own.tailscale;
+        const pl = own.plugins || null;
+        const hasDest = !!(rd.destinations && rd.destinations.length);
+        let h = '<div class="rs-list"><label class="rs-every"><input type="checkbox" data-all checked> <span><b>Everything</b></span></label>';
+        if (hasOwn || hasDest || hasAddr || hasTs || pl) h += '<div class="rs-sub">Pushraker</div>';
+        if (hasOwn) h += `<label><input type="checkbox" id="bk-own" checked> <span><b>General</b><small>${ctx.own}</small></span></label>`;
+        // Its address and port: ticked only when they are this install's
+        // (another computer's would break every link)
+        if (hasAddr) h += `<label><input type="checkbox" id="bk-addr"${own.address.address === ctx.addrHere ? ' checked' : ' data-apart'}> <span><b>Address and port</b><small>${esc(own.address.address || 'none')}, port ${esc(String(own.address.port || ''))}</small></span></label>`;
+        // Advertising the routes: only where Pushraker reaches this
+        // computer's Tailscale (as Pushraker › Tailscale works it out)
+        if (hasTs) h += `<label><input type="checkbox" id="bk-ts" checked> <span><b>Tailscale</b><small>Site number ${esc(String(own.tailscale.site))}${(own.tailscale.printers || []).length ? '; ' + esc(own.tailscale.printers.join(', ')) : ''}</small></span></label>`
+            + (ctx.canAdv ? '<label class="rs-in"><input type="checkbox" id="bk-ts-adv"> <span><b>Advertise the routes</b><small>Changes the routes this computer advertises to your tailnet</small></span></label>'
+                : `<label class="rs-in rs-off"><input type="checkbox" id="bk-ts-adv" disabled data-never> <span><b>Advertise the routes</b><small>Route advertising unavailable on this computer. <a href="${Onboard.DOCS}tailscale.md" target="_blank" rel="noopener">Docs</a></small></span></label>`);
+        if (hasDest) h += `<label><input type="checkbox" id="bk-dest" checked> <span><b>Destinations (${rd.destinations.length})</b><small>Added, or overwritten when one here has the same name (its token or password stays). Others here are left as they are</small></span></label>`;
+        if (pl) {
+            const all = (pl.plugins || []).concat((pl.harnesses || []).filter(x => x.held));
+            const ups = (pl.plugins || []).filter(x => x.uploaded).map(x => x.name).concat((pl.harnesses || []).filter(x => x.custom).map(x => x.name));
+            const third = (pl.plugins || []).filter(x => x.third_party && !x.uploaded);
+            const ours = all.filter(x => !x.uploaded && !x.third_party);
+            // Newest versions, except one the backup has held at a version
+            const heldOnes = ours.filter(x => x.held && x.version);
+            h += `<label><input type="checkbox" id="bk-plug" checked> <span><b>Plugins and harnesses</b><small>${ours.length ? esc(ours.map(x => x.name).join(', ')) + '. Newest versions are downloaded' + (heldOnes.length ? '; held at the backup\'s version: ' + esc(heldOnes.map(x => x.name + ' ' + x.version).join(', ')) : '') + '.' : 'None of Pushraker\'s in the backup'}</small></span></label>`
+                // Someone else's code, from an address the file names: its
+                // own box, unticked, the address shown
+                + (third.length ? `<label><input type="checkbox" id="bk-plug3"> <span><b>Third-party plugins and harnesses</b><small>${third.map(x => esc(x.name) + ': ' + esc(x.source)).join('<br>')}</small></span></label>`
+                    + '<div class="rs-warn">⚠️ Not Pushraker\'s. Downloaded from the addresses above and run on your printer, at your own risk. Only tick this for a backup you made yourself.</div>' : '')
+                + (ups.length ? `<div class="rs-warn">⚠️ Unavailable: ${esc(ups.join(', '))}</div>` : '');
+        }
+        h += '</div>';
+        if (rd.printers.length) h += '<div class="rs-sub">Printers</div>';
+        h += rd.printers.map((p, i) => {
+            const t = pick(p, rd.printers.length);
+            return `<div class="bk-mrow"><div><b>${esc(p.name)}</b>${p.model && lc(p.model) !== lc(p.name) ? ' (' + esc(p.model) + ')' : ''}</div>` +
+                `<select class="nt-input" data-mi="${i}" aria-label="Restore onto"><option value="-">Don't restore</option>` +
+                here.map(x => `<option value="${esc(x.id)}"${x.id === t ? ' selected' : ''}>Onto ${esc(full(x))}</option>`).join('') +
+                // Standalone: the printer added again, at its address
+                // (a Bambu Lab one: its access code asked for, below; a
+                // backup never holds it)
+                (makeable(p) ? `<option value="+"${t === '+' ? ' selected' : ''}>Create new printer</option>` : '') +
+                `</select>` +
+                (p.connector === 'bambu' ? `<div class="bk-code" data-mc="${i}" hidden><label>Access code <input class="nt-input" type="password" autocomplete="off" spellcheck="false" data-code="${i}" aria-label="${esc(p.name)}: access code"></label><small>On the printer's screen, under its network settings. It isn't in a backup.</small></div>` : '') +
+                `<p class="bk-red" data-mw="${i}"></p>` +
+                `<div class="rs-list bk-parts">${p.parts.map(k => `<label><input type="checkbox" data-mp="${i}" data-part="${esc(k)}" checked> <span><b>${esc(ctx.part(k))}</b></span></label>`).join('')}</div></div>`;
+        }).join('');
+        map.innerHTML = h;
+        el('bk-in-red').textContent = '⚠️ Restoring this backup will replace existing settings. Tokens, passwords and webhook URLs stay as they are.';
+        const on = id => !!(el(id) && el(id).checked);
+        const boxes = () => [...map.querySelectorAll('input[type=checkbox]:not([data-all]):not(:disabled):not(#bk-ts-adv):not(#bk-plug3):not([data-apart])')];
+        // Restore works after the countdown, with something chosen; a
+        // printer not restored has its parts greyed out; another model
+        // gets a warning
+        let left = ctx.countdown, timer = null;
+        const show = () => {
+            let any = ['bk-dest', 'bk-own', 'bk-addr', 'bk-ts', 'bk-plug', 'bk-plug3'].some(on), noCode = false;
+            // (advertising goes with Tailscale)
+            const adv = el('bk-ts-adv');
+            if (adv && !adv.hasAttribute('data-never')) { adv.disabled = !on('bk-ts'); adv.closest('label').classList.toggle('rs-off', !on('bk-ts')); if (!on('bk-ts')) adv.checked = false; }
+            map.querySelectorAll('[data-mi]').forEach(sel => {
+                const i = +sel.dataset.mi, p = rd.printers[i], make = sel.value === '+';
+                const t = make ? { id: '+', name: p.name, model: p.model } : here.find(x => x.id === sel.value);
+                const warn = map.querySelector(`[data-mw="${i}"]`);
+                // A Bambu Lab printer to add: its access code, before Restore works
+                const code = map.querySelector(`[data-mc="${i}"]`);
+                if (code) {
+                    code.hidden = !make;
+                    if (make && !/^\S{4,16}$/.test(code.querySelector('input').value.trim())) noCode = true;
+                }
+                map.querySelectorAll(`[data-mp="${i}"]`).forEach(b => {
+                    b.disabled = !t;
+                    b.closest('label').classList.toggle('rs-off', !t);
+                });
+                if (t && map.querySelector(`[data-mp="${i}"]:checked`)) any = true;
+                const differs = x => p.model && x.model && p.model.toLowerCase() !== x.model.toLowerCase();
+                // Onto another model; or not restored, and no printer here
+                // is that model
+                warn.textContent = (t ? differs(t) : here.length > 0 && here.every(differs))
+                    ? `⚠️ Different printer model (${p.model})` : '';
+            });
+            const all = map.querySelector('[data-all]');
+            const bs = boxes();
+            if (all) all.checked = bs.length > 0 && bs.every(b => b.checked);
+            if (left > 0 && timer === null) timer = setTimeout(() => { timer = null; left--; show(); }, 1000);
+            el('bk-yes').disabled = left > 0 || !any || noCode;
+            el('bk-yes').textContent = left > 0 ? `Restore (${left})` : 'Restore';
+            map.querySelectorAll('[data-code]').forEach(inp => {
+                const shown = !inp.closest('.bk-code').hidden;
+                inp.classList.toggle('nt-live-bad', shown && !/^\S{4,16}$/.test(inp.value.trim()));
+            });
+        };
+        map.oninput = e => { if (e.target.dataset && 'code' in e.target.dataset) show(); };
+        map.onchange = e => {
+            if (e.target.type === 'checkbox' && 'all' in e.target.dataset) boxes().forEach(b => { b.checked = e.target.checked; });
+            show();
+        };
+        show();
+        m.classList.add('open');
+        el('bk-no').focus();
+        return new Promise(resolve => {
+            const close = v => { clearTimeout(timer); timer = null; left = 0; m.classList.remove('open'); el('bk-yes').onclick = el('bk-no').onclick = null; resolve(v); };
+            el('bk-no').onclick = () => close(null);
+            el('bk-yes').onclick = () => {
+                if (el('bk-yes').disabled) return;
+                // What was chosen when Restore was pressed
+                const chosen = [...map.querySelectorAll('[data-mi]')].map(sel => {
+                    const codeIn = map.querySelector(`[data-code="${sel.dataset.mi}"]`);
+                    return { i: +sel.dataset.mi, value: sel.value, code: codeIn ? codeIn.value.trim() : '',
+                        parts: [...map.querySelectorAll(`[data-mp="${sel.dataset.mi}"]:checked`)].map(b => b.dataset.part) };
+                });
+                close({ chosen, want: { own: on('bk-own'), addr: on('bk-addr'), ts: on('bk-ts'), adv: on('bk-ts-adv'), plug: on('bk-plug'), plug3: on('bk-plug3'), dest: on('bk-dest') } });
+            };
+        });
+    }
+};
+</script>
+<!--/onboard-->
 <script>
 (function () {
     'use strict';
@@ -1762,7 +2086,8 @@
             };
             const done = v => { clearTimeout(timer); document.removeEventListener('keydown', escKey); box.classList.remove('open'); resolve(v); };
             const escKey = e => { if (e.key === 'Escape') done(false); };
-            yes.onclick = () => { if (!yes.disabled) done(true); };
+            // (data-none: nothing chosen in the box yet, as in Clear history)
+            yes.onclick = () => { if (!yes.disabled && !yes.dataset.none) done(true); };
             no.onclick = () => done(false);
             box.onclick = e => { if (e.target === box) done(false); };
             document.addEventListener('keydown', escKey);
@@ -1805,6 +2130,10 @@
         if (!list) queued = [];
         const call = (path, body) => apiAt(at || '', path, 'POST', body);
         let ok = true;
+        // What failed (a print running, no network): still queued for the
+        // printer whose page this is after the save, so the next Save &
+        // Apply tries it again (another printer's: said, see save)
+        runQueued.failed = [];
         for (const q of todo) {
             try {
                 if (q.kind === 'hook-del') { await call('/server/pushraker/hooks', { delete: q.name }); say(`Incoming webhook deleted: ${q.name}`); }
@@ -1815,7 +2144,7 @@
                 }
                 else if (q.kind === 'plugin') {
                     // Refused (a print is running) before anything is said to download
-                    if (q.action !== 'remove') {
+                    if (!['remove', 'auto', 'link', 'option'].includes(q.action)) {
                         const rd = await call('/server/pushraker/extensions', { action: 'ready' });
                         if (rd && rd.error) throw new Error(rd.error);
                     }
@@ -1823,7 +2152,10 @@
                     if (q.action === 'update') say(`Updating the ${q.name} ${q.harness ? 'harness' : 'plugin'}…`);
                     const body = q.action === 'repo' ? { action: 'repo', url: q.id }
                         : q.action === 'upload' ? { action: 'upload', name: q.name, data: q.data }
-                        : q.action === 'version' ? { action: 'version', id: q.id, version: q.version } : { action: q.action, id: q.id };
+                        : q.action === 'version' ? { action: 'version', id: q.id, version: q.version }
+                        : q.action === 'auto' ? { action: 'auto', id: q.id, on: !!q.on }
+                        : q.action === 'option' ? { action: 'option', id: q.id, key: q.key, value: q.value }
+                        : q.action === 'link' ? { action: 'link', id: q.id, url: q.url || '' } : { action: q.action, id: q.id };
                     if (q.action === 'version') say(`Installing ${q.name} ${q.version}…`);
                     if (q.action === 'release') say(`${q.name}: back to the newest…`);
                     let d = await call('/server/pushraker/extensions', body);
@@ -1848,7 +2180,7 @@
                     // Installed: its Settings glows once the console is closed
                     if (q.action === 'install') afterClose.push(() => loadPlugins().then(() => pxGlowWhenShown([`[data-px-set="${CSS.escape(q.id)}"]`])));
                 }
-            } catch (e) { ok = false; say(`!! ${q.name}: ${e.message}`); }
+            } catch (e) { ok = false; runQueued.failed.push(q); say(`!! ${q.name}: ${e.message}`); }
         }
         hooks = null;
         if (hooksWired) hookCall();
@@ -1879,7 +2211,7 @@
         });
         box.querySelectorAll('[data-hook-del]').forEach(b => b.onclick = async () => {
             const h = hooks[+b.dataset.hookDel];
-            if (!await confirmDanger(`⚠️ Delete ${h.name}'s incoming webhook?`, `${h.name} can't send notifications any more once you save. A new one gets a new URL.`, 'Delete')) return;
+            // (confirmed at Save & Apply, with any others)
             queue({ kind: 'hook-del', name: h.name });
             drawHooks();
         });
@@ -1898,6 +2230,8 @@
         }
     }
     function wireHooks() {
+        // (what was said about the name before this one)
+        el('nt-hook-name').addEventListener('input', () => { el('nt-hook-msg').textContent = ''; });
         el('nt-hook-addbtn').onclick = async () => {
             const name = el('nt-hook-name').value.trim();
             if (!name) { el('nt-hook-msg').textContent = 'Name the webhook first, e.g. Obico.'; return; }
@@ -1943,7 +2277,7 @@
                 ? `<span class="nt-sub">X or Y driver over <input class="nt-input nt-layer nt-deg" id="nt-driver-hot" type="number" min="40" max="150" inputmode="numeric" value="${esc(state.driver_temp)}"> °C</span>`
                 : '';
             const bed = meta.id === 'bed_cooled'
-                ? `<span class="nt-sub">After a print ends, bed below <input class="nt-input nt-layer nt-deg" id="nt-bed-cool" type="number" min="20" max="100" inputmode="numeric" value="${esc(state.bed_cool_temp)}"> °C</span>`
+                ? `<span class="nt-sub">After a print ends, bed below <span style="white-space:nowrap"><input class="nt-input nt-layer nt-deg" id="nt-bed-cool" type="number" min="20" max="100" inputmode="numeric" value="${esc(state.bed_cool_temp)}"> °C</span></span>`
                 : '';
             const recon = meta.id === 'reconnected'
                 ? `<span class="nt-sub">After <input class="nt-input nt-layer nt-deg" id="nt-reconnect" type="number" min="1" max="1440" inputmode="numeric" value="${esc(state.reconnect_minutes)}"> min unreachable, and when it answers again</span>`
@@ -2138,7 +2472,7 @@
         return `${label ? ` <span class="nt-dim">${esc(label)}:</span>` : ''}<button type="button" class="btn btn-secondary ${mini ? 'nt-mini' : 'nt-data-btn'}" data-tpl="${key}">Edit${mark}</button>`;
     }
     // The stock rows: Stock notifications' table and Pushraker › General's
-    const UNIVERSAL_ROWS = ['pushraker_error', 'pushraker_update'];
+    const UNIVERSAL_ROWS = ['pushraker_error', 'pushraker_update', 'pushraker_hardware', 'pushraker_diagnostics'];
     const SA = Array.isArray(window.PUSHRAKER_PRINTERS);
     // Pushraker › General's Pushraker notifications, as the page has them
     function uniPayload() {
@@ -2203,13 +2537,17 @@
     // Hardware a plugin is for, on a printer, without the plugin: a banner
     // that says so and leads to Plugins. Closed: once per install (kept by
     // Pushraker), and shown again if the hardware goes and comes back.
-    // The plugins banner: hardware found whose plugin isn't installed, and
-    // every plugin or harness update available. Closed, it stays closed
-    // (kept by Pushraker) for what it showed: an update until a newer
-    // version or Check for updates (checked: those shown again)
+    // The plugins banner: hardware found whose plugin isn't installed (or,
+    // standalone, isn't added to that printer), and every plugin or
+    // harness update available. Closed, it stays closed (kept by
+    // Pushraker) for what it showed, until Check for updates (checked:
+    // all shown again), a newer version, or the hardware gone and back
     async function pxBanner(checked) {
         const b = el('px-banner');
-        let miss = [], ups = [];
+        // miss: hardware whose plugin isn't installed; off: installed, but
+        // not added to that printer (standalone)
+        // screen: HelixScreen on a printer without Pushraker's settings
+        let miss = [], off = [], ups = [], screen = [];
         // The found-and-closed list, kept by Pushraker
         const banner = async body => {
             body = Object.assign({ action: 'banner' }, body);
@@ -2224,6 +2562,11 @@
                 const d = await (await fetch('/api/plugins', { credentials: 'same-origin' })).json();
                 miss = (d.plugins || []).filter(x => !x.installed && !x.third_party && (x.in_use || []).length)
                     .map(x => ({ id: x.id, name: x.name, printers: x.in_use }));
+                off = (d.plugins || []).filter(x => x.installed && x.kind === 'plugin' && x.id !== 'helixscreen')
+                    .map(x => ({ id: x.id, name: x.name, printers: (x.printers || []).filter(p => p.fits && !p.on).map(p => p.name) }))
+                    .filter(x => x.printers.length);
+                const hx = (d.plugins || []).find(x => x.id === 'helixscreen');
+                screen = hx ? (hx.printers || []).filter(p => p.fits && !p.on && !p.taken).map(p => p.name) : [];
                 ups = [...(d.plugins || []), ...(d.harness_list || [])].filter(x => x.installed && x.update && x.update.ok && !x.update.held)
                     .map(x => ({ id: x.id, name: x.name, latest: x.update.latest }));
             } else {
@@ -2231,27 +2574,44 @@
                 miss = (d.extensions || []).filter(x => x.kind === 'plugin' && !x.installed && x.needed)
                     .map(x => ({ id: x.id, name: x.name, printers: [(state && state.name) || 'This printer'] }));
                 ups = (d.updates || []).filter(u => u.ok && !u.held).map(u => ({ id: u.id, name: u.name, latest: u.latest }));
+                try {
+                    const st = await api('/server/pushraker/screen');
+                    if (st.helixscreen && !st.added && !st.other && !st.by_hand) screen = [(state && state.name) || 'This printer'];
+                } catch (e) { screen = []; }
             }
-            const hw = miss.flatMap(m => m.printers.map(p => m.id + '@' + p));
+            const hw = miss.flatMap(m => m.printers.map(p => m.id + '@' + p))
+                .concat(off.flatMap(m => m.printers.map(p => 'add:' + m.id + '@' + p)))
+                .concat(screen.map(p => 'screen:helixscreen@' + p));
             const upKey = u => 'update:' + u.id + '@' + u.latest;
             keys = hw.concat(ups.map(upKey));
-            // Check for updates: the updates' banner shows again
-            if (checked) await banner({ current: hw });
+            // Check for updates: everything closed shows again (updates
+            // and hardware found)
+            if (checked) await banner({ current: [] });
             const closed = new Set((await banner({ current: keys })).closed || []);
             ups = ups.filter(u => !closed.has(upKey(u)));
             miss = miss.map(m => Object.assign(m, { printers: m.printers.filter(p => !closed.has(m.id + '@' + p)) }))
                 .filter(m => m.printers.length).map(m => Object.assign(m, { where: m.printers.join(', ') }));
-        } catch (e) { miss = []; ups = []; }
-        if (!miss.length && !ups.length) { b.hidden = true; return; }
+            off = off.map(m => Object.assign(m, { printers: m.printers.filter(p => !closed.has('add:' + m.id + '@' + p)) }))
+                .filter(m => m.printers.length).map(m => Object.assign(m, { where: m.printers.join(', ') }));
+            screen = screen.filter(p => !closed.has('screen:helixscreen@' + p));
+        } catch (e) { miss = []; off = []; ups = []; screen = []; }
+        if (!miss.length && !off.length && !ups.length && !screen.length) { b.hidden = true; return; }
+        // The link: what the lines ask (one kind: said; mixed: the tab)
+        const kinds = [miss.length, off.length + screen.length, ups.length].filter(n => n).length;
         el('px-banner-text').innerHTML = miss.map(m => `🧩 <b>${esc(m.where)}</b> has hardware the <b>${esc(m.name)}</b> plugin supports, but the plugin isn't installed.`)
+            .concat(off.map(m => `🧩 <b>${esc(m.where)}</b> has hardware the <b>${esc(m.name)}</b> plugin supports, but the plugin isn't added to ${m.printers.length > 1 ? 'them' : 'it'}.`))
+            .concat(screen.length ? [`🧩 <b>${esc(screen.join(', '))}</b> ${screen.length > 1 ? 'have' : 'has'} HelixScreen, but Pushraker's settings aren't on ${screen.length > 1 ? 'their screens' : 'its screen'}.`] : [])
             .concat(ups.map(u => `⬆️ <b>${esc(u.name)} ${esc(u.latest)}</b> is available.`)).join('<br>')
-            + ` <a href="#" id="px-banner-go">${!ups.length ? 'Install it in Plugins' : !miss.length ? 'Update in Plugins and harnesses' : 'Go to Plugins and harnesses'}</a>`;
+            + ` <a href="#" id="px-banner-go">${kinds > 1 ? 'Go to Plugins and harnesses' : miss.length ? 'Install it in Plugins' : (off.length || screen.length) ? 'Add it in Plugins' : 'Update in Plugins and harnesses'}</a>`;
         el('px-banner-go').onclick = e => {
             e.preventDefault();
             const t = document.querySelector('.tb-tab[data-tab="hm-plugins"]') || document.querySelector('.tb-tab[data-tab="plugins"]');
             if (t) { const acc = t.closest('.tb-acc'); if (acc) acc.classList.add('open'); t.click(); }
             // The buttons it's about glow: Install, Update
+            // (not added: its Settings, where Add is)
             pxGlowWhenShown(miss.map(m => `[data-px-act="install"][data-px-id="${CSS.escape(m.id)}"]`)
+                .concat(off.map(m => `.px-gear[data-id="${CSS.escape(m.id)}"]`))
+                .concat(screen.length ? ['.px-gear[data-id="helixscreen"]', '#hx-btn'] : [])
                 .concat(ups.map(u => `[data-px-act="update"][data-px-id="${CSS.escape(u.id)}"]`)));
         };
         el('px-banner-x').onclick = () => { b.hidden = true; banner({ current: keys, close: true }).catch(() => { /* hidden here anyway */ }); };
@@ -2401,6 +2761,7 @@
         goToSetting('stock', `.tb-panel[data-panel="stock"] tr[data-row="${rid}"] td`);
     }
     function showTab(k) {
+        if (k === 'general') enableNudge();
         if (k === 'about' && !upLoaded) upLoad();
         if (k === 'about') abResources();
         if (k === 'history') hiLoad();
@@ -2554,8 +2915,8 @@
             navin.append(acc);
         }
         saPlace(window.PUSHRAKER_PRINTER);
-        // The lines kept up to date
-        setInterval(async () => {
+        // The lines kept up to date (and read again right after a save)
+        window.__statLines = async () => {
             try {
                 const r = await fetch('/api/printers', { credentials: 'same-origin' });
                 const d = await r.json();
@@ -2566,7 +2927,8 @@
                     pstat(dot, p);
                 }
             } catch (e) { /* the host restarting: next time */ }
-        }, 15000);
+        };
+        setInterval(window.__statLines, 15000);
     })();
     document.querySelectorAll('.tb-tab[data-tab]').forEach(b => { b.onclick = () => {
         showTab(b.dataset.tab);
@@ -2620,7 +2982,10 @@
         let m;
         // Not a Klipper printer (Bambu Lab): no macros to add
         if (state && state.meta && state.meta.klipper === false) { el('mx-wrap').style.display = 'none'; return; }
-        try { m = await mxCall(); } catch (e) {
+        // (a slow answer for a printer since left: not shown on this one)
+        const asked = window.PUSHRAKER_PRINTER;
+        try { m = await mxCall(); if (asked !== window.PUSHRAKER_PRINTER) return; } catch (e) {
+            if (asked !== window.PUSHRAKER_PRINTER) return;
             // Not answering (or another error): said as it is, no button
             el('mx-wrap').style.display = (pfView && pfView.needed) ? 'none' : '';
             el('mx-btn').style.display = 'none';
@@ -2654,12 +3019,14 @@
             // macros (and reads version 2's console line from 0.5 on)
             const shared = m.printer_pushraker ? ' The Pushraker installed on this printer uses them too.' : '';
             if (remove && !await confirmDanger('⚠️ Remove the macros?', 'Completed and cancelled prints no longer get a picture.' + shared, 'Remove macros')) return;
-            if (replace && !await confirmModal('Replace the macros?', `The printer's ${which} are replaced with this Pushraker's (v${m.version}).` + (m.printer_pushraker ? ' The Pushraker installed on this printer needs version 0.5 or newer to use them.' : ''), 'Replace macros', 'Keep')) return;
+            if (replace && !await confirmModal('Replace the macros?', `The printer's ${which} are replaced with this Pushraker's (v${m.version}).` + (m.printer_pushraker ? ' The Pushraker installed on this printer needs version 0.5 or newer to use them.' : '') + ' Printer may restart.', 'Replace macros', 'Keep')) return;
+            // Adding restarts Klipper (when it isn't busy): said first
+            if (!remove && !replace && !await confirmModal('Add the macros?', 'Completed and cancelled prints get a picture. Printer may restart.', 'Add macros', 'Go back')) return;
             b.disabled = true;
             el('mx-status').textContent = remove ? 'Removing…' : 'Adding…';
             try {
-                await mxCall(remove ? 'remove' : 'add');
-                el('mx-status').textContent = (remove ? 'Removed' : replace ? 'Replaced' : 'Added') + '. Takes effect when the printer restarts.';
+                const r = await mxCall(remove ? 'remove' : 'add');
+                el('mx-status').textContent = (remove ? 'Removed' : replace ? 'Replaced' : 'Added') + (!remove && r && r.restarted ? '. Restarting Klipper.' : '. Takes effect when Klipper restarts.');
             } catch (e) { el('mx-status').textContent = e.message; }
             b.disabled = false;
             mxLoad();
@@ -2697,21 +3064,33 @@
             if (x.experimental) { const e = document.createElement('span'); e.className = 'px-exp'; e.textContent = ' [experimental]'; name.append(e); }
             info.append(name);
             const tag = (t, c) => { const s = document.createElement('span'); s.className = 'px-tag' + (c ? ' ' + c : ''); s.textContent = t; info.append(s); };
+            // (as standalone's rows: the same tags, in the same order)
+            if (x.type) tag(x.type === 'software' ? 'Software' : 'Hardware');
             if (x.third_party) tag('Third party');
             if (x.error) tag('Failed', 'err');
-            else if (x.installed) tag('Installed' + (x.version ? ' ' + x.version : ''), 'on');
+            else if (x.installed) tag('Installed' + (x.version ? ' ' + x.version : '') + (x.build ? ' ' + x.build : ''), 'on');
             if (x.custom) tag('Custom', 'custom');
-            else if (x.held) tag('Held');
-            // A newer version of the plugin (Check for updates)
+            // A newer version of the plugin (Check for updates); one held
+            // on an older version isn't offered it
             const up = x.installed ? (d.updates || []).find(u => u.id === x.id) : null;
-            if (up) tag(up.ok ? 'Update available: ' + up.latest : `${up.latest} needs Pushraker ${up.requires}`, 'up');
+            if (up) tag(up.held ? `Held · ${up.latest} available` : up.ok ? 'Update available: v' + up.latest + (x.build ? ' ' + x.build : '') + (x.size_text ? ', ' + x.size_text : '') : `${up.latest} needs Pushraker ${up.requires}`, 'up');
+            else if (x.held && !x.custom) tag('Held');
+            // Its update or another version, waiting for Save & Apply: the
+            // row stays as it is (Settings and its dot too)
+            const wUp = queued.find(q => q.kind === 'plugin' && q.id === x.id && q.action === 'update');
+            const wVer = queued.find(q => q.kind === 'plugin' && q.id === x.id && ['version', 'release', 'revert'].includes(q.action));
+            if (wVer) tag('Version changed when you save');
+            if (wUp) tag('Updated when you save');
+            // Settings changed (update check, Web UI link), as standalone's
+            if (queued.some(q => q.kind === 'plugin' && q.id === x.id && ['auto', 'link', 'option'].includes(q.action))) tag('Changed when you save');
+            if (x.replaces) { const r = document.createElement('span'); r.className = 'px-hx-models'; r.textContent = `In place of Pushraker's ${x.replaces}`; info.append(r); }
             // Its hardware isn't seen on this printer: said, never blocked
             // (it may be on its way, or not show itself to Klipper)
             const notHere = !x.installed && !x.third_party && x.matchable && !x.needed;
             const here = !x.installed && x.needed;
             const small = document.createElement('small');
             // Not installed: the version Add would install
-            small.textContent = [x.description, !x.installed && !x.third_party && x.version ? 'Version ' + x.version : '', x.error].filter(Boolean).join(' · ');
+            small.textContent = [x.description, !x.installed && !x.third_party && x.version ? 'v' + x.version + (x.build ? ' ' + x.build : '') + (x.size_text ? ', ' + x.size_text : '') : '', x.error].filter(Boolean).join(' · ');
             const url = x.url || (x.third_party && x.source) || '';
             if (url) {
                 const a = document.createElement('a');
@@ -2733,7 +3112,7 @@
             const btn = document.createElement('button');
             btn.type = 'button';
             btn.className = 'btn btn-secondary';
-            const wait = x.pendingRepo || queued.find(q => q.kind === 'plugin' && q.id === x.id);
+            const wait = x.pendingRepo || queued.find(q => q.kind === 'plugin' && q.id === x.id && ['install', 'remove', 'repo', 'upload'].includes(q.action));
             if (wait) {
                 row.classList.add('q-wait');
                 if (wait.action === 'remove') info.classList.add('q-gone');
@@ -2766,13 +3145,16 @@
                 // Remove), as standalone; Update beside it when there is one
                 const g = document.createElement('button');
                 g.type = 'button';
-                g.className = 'btn btn-secondary';
+                g.className = 'btn btn-secondary px-gear';
+                g.dataset.id = x.id;   // (the banner's link glows it)
                 g.textContent = 'Settings';
                 g.dataset.pxSet = x.id;
                 g.onclick = () => pxGearP(x);
                 const pair = document.createElement('div');
                 pair.className = 'px-pair';
-                if (up && up.ok) {
+                if (wVer) pair.append(undoBtn(() => { unqueue(wVer); pxRender(pxLast); }));
+                else if (wUp) pair.append(undoBtn(() => { unqueue(wUp); pxRender(pxLast); }));
+                else if (up && up.ok && !up.held) {
                     const u = document.createElement('button');
                     u.type = 'button';
                     u.className = 'btn btn-primary';
@@ -2784,7 +3166,7 @@
                 // Green: on this printer (its hardware or software is
                 // seen); red: installed in Pushraker only
                 const dot = document.createElement('span');
-                const lit = on => { dot.className = 'px-dot' + (on ? ' on' : ''); dot.title = on ? 'Installed on this printer' : 'Not installed on this printer'; dot.setAttribute('aria-label', dot.title); };
+                const lit = on => { dot.className = 'px-dot' + (on ? ' on' : ''); dot.title = on ? 'Added to this printer' : 'Not added to this printer'; dot.setAttribute('aria-label', dot.title); };
                 dot.setAttribute('role', 'img');
                 // A plugin that has no way to say whether it's active here
                 // gets no dot
@@ -2821,45 +3203,72 @@
             const models = (h.models || []).concat((h.experimental || []).map(m => m + ' [experimental]'));
             if (models.length) { const m = document.createElement('span'); m.className = 'px-hx-models'; m.textContent = models.join(' · '); info.append(m); }
             if (h.custom) tag('Custom', 'custom');
-            else if (h.held) tag('Held');
             const up = h.installed ? (d.updates || []).find(u => u.id === h.id) : null;
-            if (up) tag(up.ok ? 'Update available: ' + up.latest : `${up.latest} needs Pushraker ${up.requires}`, 'up');
-            const wait = queued.find(q => q.kind === 'plugin' && q.id === h.id);
-            if (wait) tag(wait.action === 'update' ? 'Updated when you save' : wait.action === 'revert' ? 'Reverted when you save' : 'Version changed when you save');
+            if (up) tag(up.held ? `Held · ${up.latest} available` : up.ok ? 'Update available: ' + up.latest : `${up.latest} needs Pushraker ${up.requires}`, 'up');
+            else if (h.held) tag('Held');
+            const wUp = queued.find(q => q.kind === 'plugin' && q.id === h.id && q.action === 'update');
+            const wVer = queued.find(q => q.kind === 'plugin' && q.id === h.id && ['version', 'release', 'revert'].includes(q.action));
+            if (wUp) tag('Updated when you save');
+            if (wVer) tag('Version changed when you save');
+            if (h.replaces) { const r = document.createElement('span'); r.className = 'px-hx-models'; r.textContent = `In place of Pushraker's ${h.replaces}`; info.append(r); }
             row.append(info);
-            if (wait) row.append(undoBtn(() => { unqueue(wait); pxRender(pxLast); }));
-            else if (h.custom) {
-                // Someone else's version in its place: Pushraker's own back
-                const r = document.createElement('button');
-                r.type = 'button';
-                r.className = 'btn btn-secondary';
-                r.textContent = 'Revert';
-                r.title = "Back to Pushraker's release";
-                r.onclick = () => { queue({ kind: 'plugin', action: 'revert', id: h.id, name: h.name, harness: true }); pxRender(pxLast); };
-                row.append(r);
-            } else if (h.installed && !h.custom && !(up && up.ok && !up.held)) {
-                const v = document.createElement('button');
-                v.type = 'button';
-                v.className = 'btn btn-secondary';
-                v.textContent = 'Versions';
-                v.onclick = () => pxVersionsP(h, true);
-                row.append(v);
-            } else if (up && up.ok) {
-                const u = document.createElement('button');
-                u.type = 'button';
-                u.className = 'btn btn-primary';
-                u.textContent = 'Update';
-                u.dataset.pxAct = 'update'; u.dataset.pxId = h.id;
-                u.onclick = () => { queue({ kind: 'plugin', action: 'update', id: h.id, name: h.name, harness: true }); pxRender(pxLast); };
-                row.append(u);
+            // As standalone's: Update (Undo while it waits) and Settings
+            // (its versions; someone else's: back to Pushraker's release)
+            const pair = document.createElement('div');
+            pair.className = 'px-pair';
+            if (wVer) pair.append(undoBtn(() => { unqueue(wVer); pxRender(pxLast); }));
+            else if (up && up.ok && !up.held) {
+                if (wUp) pair.append(undoBtn(() => { unqueue(wUp); pxRender(pxLast); }));
+                else {
+                    const u = document.createElement('button');
+                    u.type = 'button';
+                    u.className = 'btn btn-primary';
+                    u.textContent = 'Update';
+                    u.dataset.pxAct = 'update'; u.dataset.pxId = h.id;
+                    u.onclick = () => { queue({ kind: 'plugin', action: 'update', id: h.id, name: h.name, harness: true }); pxRender(pxLast); };
+                    pair.append(u);
+                }
             }
+            if (h.installed && !wVer) {
+                const s = document.createElement('button');
+                s.type = 'button';
+                s.className = 'btn btn-secondary';
+                s.textContent = 'Settings';
+                s.onclick = () => hxSettingsP(h);
+                pair.append(s);
+            }
+            row.append(pair);
             hx.append(row);
         }
+        hxOther(el('hx-more'), d.harness_other);
         // Beside the heading: when updates were last looked for
         const n = (d.updates || []).length, when = d.checked ? new Date(d.checked * 1000) : null;
         const today = when && when.toDateString() === new Date().toDateString();
         el('px-checked').textContent = !when ? 'Not checked yet'
             : `Checked ${today ? 'today' : when.toLocaleDateString()} ${when.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} · ${n ? n + (n === 1 ? ' update' : ' updates') + ' available' : 'no updates'}`;
+    }
+    // Under the harness list, folded: the other harnesses (and stock
+    // Klipper), so it's clear which printers work out of the box. Shown
+    // only: a harness comes with its printer.
+    function hxOther(box, others) {
+        others = others || [];
+        box.hidden = !others.length;
+        box.querySelector('summary').textContent = `Other harnesses (${others.length})`;
+        const list = box.querySelector('div');
+        list.textContent = '';
+        for (const h of others) {
+            const row = document.createElement('div');
+            row.className = 'px-row';
+            const info = document.createElement('div');
+            const name = document.createElement('b');
+            name.textContent = h.name;
+            info.append(name);
+            if (h.connector) { const t = document.createElement('span'); t.className = 'px-tags'; t.innerHTML = '<span class="px-tag"></span>'; t.firstChild.textContent = h.connector; info.append(t); }
+            const models = (h.models || []).concat((h.experimental || []).map(m => m + ' [experimental]'));
+            if (models.length) { const m = document.createElement('span'); m.className = 'px-hx-models'; m.textContent = models.join(' · '); info.append(m); }
+            row.append(info);
+            list.append(row);
+        }
     }
     // An installed plugin's Settings, on the printer: this printer's line
     // (HelixScreen: its screen, installed, updated or uninstalled when you
@@ -2873,6 +3282,10 @@
         const box = document.createElement('div');
         const list = document.createElement('div');
         list.className = 'px-gear-list';
+        // Its web page on this printer (Web UI), when it has one
+        const ql = queued.find(q => q.kind === 'plugin' && q.id === x.id && q.action === 'link');
+        const lk = !screen && pxLast && pxLast.links && pxLast.links[x.id]
+            ? PluginLink(pxLast.links[x.id], ql ? ql.url : undefined) : null;
         const draw = () => {
             list.textContent = '';
             const row = document.createElement('div');
@@ -2885,8 +3298,8 @@
                     : st.by_hand ? 'HelixScreen detected\nPlugin put there by hand'
                     : here ? `HelixScreen detected\nPlugin ${behind ? 'update available' : 'installed'}`
                     : 'HelixScreen detected\nPlugin not installed')
-                : x.matchable && !x.needed ? (x.type === 'software' ? 'Not detected' : 'Hardware not detected') + '\nInstalled'
-                : 'Installed');
+                : x.matchable && !x.needed ? (x.type === 'software' ? 'Not detected' : 'Hardware not detected') + '\nAdded'
+                : 'Added');
             row.innerHTML = `<span>${esc((state && state.name) || 'This printer')}${!screen && x.version ? ` <small>(${esc(x.version)})</small>` : ''}</span><span class="px-st ${waiting ? '' : here ? (behind ? 'up' : 'ok') : ''}">${esc(what)}</span>`;
             const btns = document.createElement('span');
             btns.className = 'px-gear-btns';
@@ -2900,6 +3313,7 @@
             }
             row.append(btns);
             list.append(row);
+            if (lk) list.append(lk.el);
             if (screen && st && st.other && !st.by_hand) {
                 const n = document.createElement('small');
                 n.textContent = `HelixScreen is connected to ${st.other_is_printers ? 'the Pushraker installed on the printer' : 'a standalone Pushraker'}. Install connects it to this one instead.`;
@@ -2915,21 +3329,89 @@
             rm.querySelector('a').onclick = () => { gone = !gone; rmDraw(); };
         };
         rmDraw();
-        box.append(list, rm);
+        // Automatically check for updates (each plugin's own; greyed while
+        // the automatic check is off for all), as standalone's
+        const autoAll = pxLast ? pxLast.auto_global !== false : true;
+        const qa = queued.find(q => q.kind === 'plugin' && q.id === x.id && q.action === 'auto');
+        const autoOn = qa ? qa.on : !(pxLast && pxLast.auto && pxLast.auto[x.id] === false);
+        const auto = document.createElement('div');
+        auto.className = 'px-gear-auto';
+        auto.innerHTML = `<label${autoAll ? '' : ' class="px-dim"'}><input type="checkbox"${autoOn && autoAll ? ' checked' : ''}${autoAll ? '' : ' disabled'}> Automatically check for updates</label>`
+            + (autoAll ? '' : '<button type="button" class="nt-i" aria-label="Why it\'s off">?</button><div class="nt-tip">Check for updates automatically is off in <b>Pushraker › About</b>.</div>');
+        const tipBtn = auto.querySelector('.nt-i');
+        if (tipBtn) tipBtn.onclick = () => auto.querySelector('.nt-tip').classList.toggle('open');
+        // The plugin's own settings (its manifest's options): a tick box
+        // each, with its ?
+        const qo = queued.filter(q => q.kind === 'plugin' && q.id === x.id && q.action === 'option');
+        const opts = document.createElement('div');
+        opts.className = 'px-gear-auto';
+        for (const o of x.options || []) {
+            const q = qo.find(q => q.key === o.id);
+            const row = document.createElement('div');
+            row.innerHTML = `<label><input type="checkbox" data-key="${esc(o.id)}"${(q ? q.value : o.value) ? ' checked' : ''}> ${esc(o.label || o.id)}</label>`
+                + (o.info ? '<button type="button" class="nt-i" aria-label="About">?</button><div class="nt-tip"></div>' : '');
+            if (o.info) {
+                row.querySelector('.nt-tip').textContent = o.info;
+                row.querySelector('.nt-i').onclick = () => row.querySelector('.nt-tip').classList.toggle('open');
+            }
+            opts.append(row);
+        }
+        box.append(list);
+        if ((x.options || []).length) box.append(opts);
+        if (!x.third_party) box.append(auto);
+        box.append(rm);
+        // Far left: Install another version (ours); someone else's in
+        // place of ours: back to Pushraker's release
         let other = null, wantOther = false;
-        if (!x.third_party && !x.custom) {
+        if (!x.third_party || x.custom) {
             other = document.createElement('a');
             other.role = 'button';
-            other.textContent = 'Install another version';
+            other.textContent = x.custom ? 'Revert to Pushraker\'s release' : 'Install another version';
             other.onclick = () => { wantOther = true; document.getElementById('pr-danger-no').click(); };
         }
         const ok = await confirmDanger(`${x.name}${x.version ? ' ' + x.version : ''}`, '', 'Done', box, true, other);
-        if (wantOther) { await pxVersionsP(x, false); return; }
+        // Install another version opens over Settings; Settings comes back
+        if (wantOther) {
+            if (x.custom) { pxRevertP(x, false); return; }
+            await pxVersionsP(x, false);
+            return pxGearP(x);
+        }
         if (!ok) return;
         if (gone) { queue({ needed: !!x.needed, kind: 'plugin', action: 'remove', id: x.id, name: x.name }); pxRender(pxLast); return; }
         if (was) unqueue(was);
         if (act) queue({ kind: 'screen', action: act, name: 'HelixScreen', id: 'helixscreen@screen' });
+        if (qa) unqueue(qa);
+        qo.forEach(unqueue);
+        for (const o of x.options || []) {
+            const v = opts.querySelector(`input[data-key="${CSS.escape(o.id)}"]`).checked;
+            if (v !== !!o.value) queue({ kind: 'plugin', action: 'option', id: x.id, name: x.name, key: o.id, value: v });
+        }
+        const now = auto.querySelector('input').checked;
+        const saved = !(pxLast && pxLast.auto && pxLast.auto[x.id] === false);
+        if (!x.third_party && autoAll && now !== saved) queue({ kind: 'plugin', action: 'auto', id: x.id, name: x.name, on: now });
+        if (ql) unqueue(ql);
+        const url = lk ? lk.value() : undefined;
+        if (url !== undefined) queue({ kind: 'plugin', action: 'link', id: x.id, name: x.name, url });
         pxRender(pxLast);
+    }
+    // Someone else's version in place of ours: back to Pushraker's release
+    // (at Save & Apply)
+    function pxRevertP(x, harness) {
+        queued.filter(q => q.kind === 'plugin' && q.id === x.id).forEach(unqueue);
+        queue({ kind: 'plugin', action: 'revert', id: x.id, name: x.name, harness });
+        pxRender(pxLast);
+    }
+    // A harness's Settings: its versions (it comes and goes with its
+    // printer); someone else's: back to Pushraker's release
+    async function hxSettingsP(h) {
+        if (!h.custom) return pxVersionsP(h, true);
+        const link = document.createElement('a');
+        link.role = 'button';
+        link.textContent = 'Revert to Pushraker\'s release';
+        let want = false;
+        link.onclick = () => { want = true; document.getElementById('pr-danger-no').click(); };
+        await confirmDanger(`${h.name}${h.version ? ' ' + h.version : ''}`, 'Someone else\'s version (Custom).', 'Done', null, true, link);
+        if (want) pxRevertP(h, true);
     }
     // Check for updates: now, every plugin (nothing to save)
     window.PushrakerBanner = pxBanner;
@@ -2940,8 +3422,8 @@
             const r = await api('/server/pushraker/extensions', 'POST', { action: 'check' });
             pxRender(r);
             pxBanner(true);
-            if (r.error) pxMsg(r.error, true);
-        } catch (e) { pxMsg(String(e.message || e), true); el('px-checked').textContent = ''; }
+            if (r.error) el('px-checked').innerHTML = `<span style="color:var(--error)">${esc(r.error)}</span>`;
+        } catch (e) { el('px-checked').innerHTML = `<span style="color:var(--error)">${esc(String(e.message || e))}</span>`; }
         el('px-check').disabled = false;
     };
     // Install another version (an earlier one of ours), held there until
@@ -2959,9 +3441,12 @@
             const why = !v.ok ? `needs Pushraker ${esc(v.requires)}` : v.current ? 'installed' : v.made_for ? `released with Pushraker ${esc(v.made_for)}` : '';
             box.innerHTML += `<label><input type="radio" name="pv" value="${esc(v.version)}"${v.current || !v.ok ? ' disabled' : ''}><span>${esc(v.version)}</span><small>${why}</small></label>`;
         }
+        box.innerHTML += '<p class="px-ver-note">An older version is kept until you choose <b>Back to the newest</b>; no update notifications for it meanwhile. Someone else\'s version: <b>Third-party plugins</b>.</p>';
         if (!await confirmDanger(`${x.name}: install another version`, '', 'Install', box, true)) return;
         const pick = box.querySelector('input[name="pv"]:checked');
         if (!pick) return;
+        // (one version change for it at a time: an earlier one goes)
+        queued.filter(q => q.kind === 'plugin' && q.id === x.id && ['version', 'release', 'update', 'revert'].includes(q.action)).forEach(unqueue);
         queue(pick.value ? { kind: 'plugin', action: 'version', id: x.id, name: x.name, version: pick.value, harness }
             : { kind: 'plugin', action: 'release', id: x.id, name: x.name, harness });
         pxRender(pxLast);
@@ -2979,7 +3464,7 @@
     }
     function pxMsg(text, err) { const m = el('px-msg'); m.textContent = text || ''; m.classList.toggle('err', !!err); }
     async function loadPlugins() {
-        try { pxRender(await api('/server/pushraker/extensions')); } catch (e) { el('px-list').innerHTML = ''; pxMsg(String(e.message || e), true); }
+        try { pxRender(await api('/server/pushraker/extensions')); } catch (e) { el('px-list').innerHTML = `<div class="hm-msg err">${esc(String(e.message || e))}</div>`; }
     }
     el('px-add').onclick = async () => {
         const url = el('px-url').value.trim();
@@ -3028,40 +3513,29 @@
     // adding a printer; installing it here is turning it on), then Add
     // destination glows
     agreed.then(async () => {
-        if (!window.__agreedNow || window.PUSHRAKER_PRINTER || window.PUSHRAKER_EMBED) return;
-        let found = [];
-        try {
-            const d = await api('/server/pushraker/extensions');
-            found = (d.extensions || []).filter(x => x.kind === 'plugin' && !x.installed && !x.third_party && x.needed);
-        } catch (e) { found = []; }
+        if (window.PUSHRAKER_PRINTER || window.PUSHRAKER_EMBED) return;
+        // Onboarded at the Printer screen's Save & Apply already (read and
+        // cleared on every load: never left for a later one)
+        let done = false;
+        try { done = !!sessionStorage.getItem('pushraker-onboarded'); sessionStorage.removeItem('pushraker-onboarded'); } catch (e) { /* private window */ }
+        // Agreed on this load, or on the one before the Printer screen's
+        // Save & Apply (which reloads the page)
+        let fresh = !!window.__agreedNow;
+        try { if (sessionStorage.getItem('pushraker-agreed-now')) fresh = true; sessionStorage.removeItem('pushraker-agreed-now'); } catch (e) { /* private window */ }
+        if (!fresh) return;
+        if (done) { glowAdd(); return; }
+        // No Printer screen (the printer came chosen: paxx's firmware,
+        // whose macros come with it): onboarding here
+        const nm = (state && state.name) || 'This printer';
+        const info = await pfOnboardInfo(nm, (state && state.model) || '', false);
+        const ans = await Onboard.ask(info, pfAsk);
         const lines = [];
         const say = l => { lines.push(l); showConsole(lines); };
-        let ran = false;
-        for (const x of found) {
-            const more = document.createElement('a');
-            more.href = 'https://github.com/noon92/pushraker/blob/main/docs/plugins.md';
-            more.target = '_blank'; more.rel = 'noopener'; more.textContent = 'Learn more';
-            if (!await confirmDanger(`${(state && state.name) || 'This printer'}: ${x.name}`,
-                `This printer has hardware the ${x.name} plugin supports. Install the plugin?`,
-                'Install plugin', more, true, null, 'Not now')) continue;
-            if (!ran) { runStart('Installing plugins', 'Installing…'); ran = true; }
-            try {
-                const rd = await api('/server/pushraker/extensions', 'POST', { action: 'ready' });
-                if (rd && rd.error) throw new Error(rd.error);
-                say(`Downloading the ${x.name} plugin…`);
-                const r = await api('/server/pushraker/extensions', 'POST', { action: 'install', id: x.id });
-                if (r.error) throw new Error(r.error);
-                (r.log && r.log.length ? r.log : [`Installed ${x.name}`]).forEach(say);
-                if (r.restart) say('It takes effect when Klipper starts');
-            } catch (e) { say(`!! ${x.name}: ${e.message}`); }
+        const ran = ans.plugins.length > 0 || ans.helixscreen;
+        if (ran) {
+            runStart('Adding printer ' + nm, 'Installing…');
+            await pfOnboardDo(ans, info, say);
         }
-        const glowAdd = () => {
-            const a = document.querySelector('.ds-add');
-            if (!a) return;
-            el('ds-acc').classList.add('open');
-            a.scrollIntoView({ block: 'center', behavior: 'smooth' });
-            pulse(a);
-        };
         if (ran) {
             runEnd('Done', !lines.some(l => l.startsWith('!! ')));
             if (pxLoaded) loadPlugins();
@@ -3070,6 +3544,24 @@
             afterClose.push(glowAdd);
         } else glowAdd();
     });
+    // Add destination glows (a new install, or standalone's printer's
+    // first visit with no destinations yet)
+    function glowAdd() {
+        const a = document.querySelector('.ds-add');
+        if (!a) return;
+        el('ds-acc').classList.add('open');
+        a.scrollIntoView({ block: 'center', behavior: 'smooth' });
+        pulse(a);
+    }
+    // A printer's General opened (or shown) with its notifications off:
+    // Enable notifications glows three times, every time (decided 20 Dec)
+    function enableNudge() {
+        if (!state || !el('nt-enabled') || el('nt-enabled').checked) return;
+        agreed.then(() => setTimeout(() => {
+            const on = document.querySelector('.tb-tab.on[data-tab]');
+            if (on && on.dataset.tab === 'general' && !el('nt-enabled').checked) pulse(el('nt-enabled').closest('label'));
+        }, 0));
+    }
     function glowEnable() {
         agreed.then(() => {
             if (el('nt-enabled').checked) return;
@@ -3463,7 +3955,17 @@
         return {
             isContents: isContents !== false,
             get: () => view.state.doc.toString(),
-            set: v => view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: v } }),
+            // Another notification's text: a new state, so Undo can't bring
+            // back the one edited before it
+            set: v => {
+                const C = window.PushrakerCM;
+                if (view.pushrakerExt && C && C.EditorState) {
+                    view.setState(C.EditorState.create({ doc: v, extensions: view.pushrakerExt }));
+                    editorChanged();
+                } else {
+                    view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: v } });
+                }
+            },
             sel: () => [view.state.selection.main.from, view.state.selection.main.to],
             replace: (a, z, text, s0, s1) => {
                 view.dispatch({ changes: { from: a, to: z, insert: text }, selection: { anchor: s0, head: s1 } });
@@ -3687,11 +4189,28 @@
         });
         const cams = Object.keys(state.meta.cameras || {});
         const def = el('nt-camera').value;
+        // More than one camera: each as a picture to click; one: its list
+        const many = t.image === 'camera' && cams.length > 1;
         el('pr-imgopts').innerHTML =
-            (t.image === 'camera' ? `<label>Camera <select id="pr-cam">${[['', `Default camera (${esc(def || 'none')})`]].concat(cams.map(c => [c, c])).map(([v, l]) =>
+            (many ? `<div class="pr-imgs pr-cams" id="pr-cams">${[['', `Default (${esc(def || 'none')})`]].concat(cams.map(c => [c, esc(c)])).map(([v, l]) =>
+                `<button type="button" class="pr-img${v === (t.camera || '') ? ' on' : ''}" data-cam="${esc(v)}"><div class="pr-th"></div>${l}</button>`).join('')}</div>`
+                : t.image === 'camera' ? `<label>Camera <select id="pr-cam">${[['', `Default camera (${esc(def || 'none')})`]].concat(cams.map(c => [c, c])).map(([v, l]) =>
                 `<option value="${esc(v)}"${v === (t.camera || '') ? ' selected' : ''}>${esc(l)}</option>`).join('')}</select></label>` : '') +
             (t.image === 'graphic' ? `<label><input type="checkbox" id="pr-remaining"${t.remaining ? ' checked' : ''}> Show filament remaining</label>` : '');
         if (el('pr-cam')) el('pr-cam').onchange = () => { editing.camera = el('pr-cam').value; renderImages(); preview(); };
+        if (many) {
+            el('pr-cams').querySelectorAll('[data-cam]').forEach(b => {
+                b.onclick = () => { editing.camera = b.dataset.cam; renderImages(); preview(); };
+            });
+            // Each camera's own picture as its thumbnail
+            for (const b of el('pr-cams').querySelectorAll('[data-cam]')) {
+                imageFor(Object.assign({}, t, { camera: b.dataset.cam }), 'camera').then(src => {
+                    const th = b.querySelector('.pr-th');
+                    if (th && src) th.style.backgroundImage = `url(${src})`;
+                    else if (th) th.innerHTML = '<small>No picture</small>';
+                });
+            }
+        }
         if (el('pr-remaining')) el('pr-remaining').onchange = () => { editing.remaining = el('pr-remaining').checked; renderImages(); preview(); };
         for (const k of meta.images) {
             if (k === 'none') continue;
@@ -3859,6 +4378,7 @@
         // the window appearing in parts
         el('pr-data').classList.add('open', 'pr-ed-loading');
         document.body.classList.add('pr-locked');
+        previewError = null;    // (the notification edited before this one's)
         try {
             await mountEditor();
             fillEditor();
@@ -3927,7 +4447,7 @@
         }
         if (c._saved && c._saved !== editing.name) {
             const ok = await confirmReset(
-                `G-code and macros that send this notification by its name (RESPOND PREFIX=notify_custom MSG=pushraker.${c._saved}) stop working once you save: Pushraker can't change them. Change them to MSG=pushraker.${editing.name}.`,
+                `G-code and macros that send this notification by its name (RESPOND PREFIX=notify_custom MSG=pushraker.${c._saved}) no longer send it once you save (they send a plain notification titled ${c._saved} instead): Pushraker can't change them. Change them to MSG=pushraker.${editing.name}.`,
                 `⚠️ Rename ${c._saved} to ${editing.name}?`, 'Rename');
             if (!ok) return false;
         }
@@ -4093,11 +4613,7 @@
             return;
         }
         const C = window.PushrakerCM;
-        cmView = new C.EditorView({
-            parent: host,
-            state: C.EditorState.create({
-                doc: ta.value,
-                extensions: [
+        const cmExt = [
                     C.lineNumbers(), C.history(), C.drawSelection(), C.EditorView.lineWrapping,
                     C.keymap.of([...C.completionKeymap, ...C.defaultKeymap, ...C.historyKeymap]),
                     C.StreamLanguage.define(C.jinja2), C.oneDark, C.bracketMatching(),
@@ -4108,17 +4624,13 @@
                         else if (u.selectionSet) updateJinjaPane();
                         if (u.focusChanged && u.view.hasFocus) { activeField = 'contents'; updateJinjaPane(); }
                     })
-                ]
-            })
-        });
+        ];
+        cmView = new C.EditorView({ parent: host, state: C.EditorState.create({ doc: ta.value, extensions: cmExt }) });
+        cmView.pushrakerExt = cmExt;
         ta.style.display = 'none';
         // When: an expression on its own (no {{ }}), with the same colours
         // and completion
-        whenView = new C.EditorView({
-            parent: el('pr-cm-when'),
-            state: C.EditorState.create({
-                doc: el('pr-when').value,
-                extensions: [
+        const whenExt = [
                     C.lineNumbers(), C.history(), C.drawSelection(), C.EditorView.lineWrapping,
                     C.keymap.of([...C.completionKeymap, ...C.defaultKeymap, ...C.historyKeymap]),
                     C.StreamLanguage.define(C.jinja2), C.oneDark, C.bracketMatching(),
@@ -4129,9 +4641,9 @@
                         else if (u.selectionSet) updateJinjaPane();
                         if (u.focusChanged && u.view.hasFocus) { activeField = 'when'; updateJinjaPane(); el('pr-blocks').style.display = 'none'; }
                     })
-                ]
-            })
-        });
+        ];
+        whenView = new C.EditorView({ parent: el('pr-cm-when'), state: C.EditorState.create({ doc: el('pr-when').value, extensions: whenExt }) });
+        whenView.pushrakerExt = whenExt;
         el('pr-when').style.display = 'none';
     }
     function unmountEditor() {
@@ -4513,6 +5025,7 @@
             const used = pg.keys.some(k => pg.to(k).includes(d.id));
             tr.innerHTML = `<td><span class="dp-dot ${used ? 'on' : 'off'}" title="${used ? 'Some notifications go here' : 'No notifications go here'}"></span>${esc(pg.name)}</td><td class="c"></td><td></td>`;
             countMenu(tr.children[1], pg, d);
+            tr.children[1].dataset.dpPrinter = pg.keys.some(k => pg.to(k).includes(d.id)) ? 'some' : 'none';
             chanCell(tr.children[2], pg, d, label);
             t.tBodies[0].append(tr);
         });
@@ -4533,6 +5046,18 @@
             t.tBodies[0].append(gap, tr);
         }
         wireTips(t);
+        dpNudge();
+    }
+    // A destination just set up (its kind chosen, its server and the rest
+    // filled in) that no printer's notifications go to yet: each
+    // printer's Notifications menu (not System notifications') glows,
+    // once when it gets there (easy to miss that it's needed; 20 Dec)
+    function dpNudge() {
+        const d = curDest(), t = el('dp-table');
+        if (!d || !t) return;
+        const ready = !!d.type && !destMissing(d);
+        if (ready && !d._ready) t.querySelectorAll('td[data-dp-printer="none"] .st-btn').forEach(b => pulse(b));
+        d._ready = ready;
     }
     // Used by some notification on some printer
     function destUsed(id) { return destUse(id).on > 0; }
@@ -4543,7 +5068,7 @@
         const ps = window.PUSHRAKER_PRINTER ? (window.PUSHRAKER_PRINTERS || []) : [{ id: '', name: '' }];
         return [...ps].sort((a, b) => a.name.localeCompare(b.name)).map(p => {
             const pg = pageOf(p.id);
-            return { name: p.name || printerName(p.id), used: pg ? pg.keys.some(k => pg.to(k).includes(id)) : null };
+            return { id: p.id, name: p.name || printerName(p.id), used: pg ? pg.keys.some(k => pg.to(k).includes(id)) : null };
         });
     }
     // On how many printers some notification sends to it, of how many
@@ -4697,7 +5222,8 @@
         if (btMeta.error_page || cur === 'error') o.push(['error', 'MFG error page']);
         if (btMeta.spoolman || cur === 'spoolman') o.push(['spoolman', 'Spoolman']);
         if (btMeta.mmu_ui || cur === 'mmu') o.push(['mmu', btMeta.mmu_ui ? `MMU (${btMeta.mmu_ui})` : 'MMU']);
-        o.push(['auto', `Automatic (${btAutoName(slot) || 'none here'})`]);
+        // (just "Automatic": what it picks depends on the notification)
+        o.push(['auto', 'Automatic']);
         o.push(['custom', 'Custom URL']);
         return o.map(([v, t]) => `<option value="${v}"${v === cur ? ' selected' : ''}>${esc(t)}</option>`).join('');
     }
@@ -5251,8 +5777,67 @@
     }
     // The open destination's missing field outlined (cleared when it's
     // typed in, or by the next check)
+    // A saved destination's problem (the server's): the field outlined
+    const PROBLEM_INPUT = { auth: 'nt-auth', username: 'nt-username', topic: 'nt-topic', telegram_chat: 'nt-tg-chat',
+        discord_mention: 'nt-dc-mention', discord_user: 'nt-dc-user', pushover_device: 'nt-po-device',
+        email_security: 'nt-email-security', email_port: 'nt-email-port', email_to: 'nt-email-to' };
+    function destProblemOutline(d) {
+        const f = d.problem_field || '';
+        if (f === 'system_channels') { chanBad(d.id, '*system'); return; }
+        if (f === 'topic' || f === 'email_to') { chanBad(d.id, window.PUSHRAKER_PRINTER ? (state.name || '') : ''); return; }
+        const id = f === 'secret' ? SECRET_BOX[d.type] : FIELD_INPUT[f] || PROBLEM_INPUT[f];
+        if (id) outlineInput(id);
+    }
+    // Above the buttons, on every tab: each saved destination that isn't
+    // sent to until it's fixed, with a link to its tab
+    // A problem with this printer's channel (its topic, recipients…):
+    // standalone, it's this printer's alone; the destination still sends
+    // for the others
+    const CHAN_FIELDS = ['topic', 'email_to', 'telegram_chat', 'system_channels'];
+    const chanProblem = d => !!(window.PUSHRAKER_PRINTER && d.problem && CHAN_FIELDS.includes(d.problem_field || ''));
+    // Every printer whose own channel for this destination has a problem
+    // (standalone): this one's, and each other printer's as last read
+    // (kept since it was open, or loaded for the destination tab). Seen
+    // from any printer's page, not only that printer's own (21 Dec)
+    function chanBadIds(d) {
+        const me = window.PUSHRAKER_PRINTER;
+        if (!me) return [];
+        const out = chanProblem(d) ? [me] : [];
+        for (const p of window.PUSHRAKER_PRINTERS || []) {
+            if (p.id === me) continue;
+            const src = ctxs[p.id] ? ctxs[p.id].server : others[p.id] && others[p.id].data;
+            const x = ((src && src.destinations) || []).find(y => y.id === d.id);
+            if (x && x.problem && CHAN_FIELDS.includes(x.problem_field || '')) out.push(p.id);
+        }
+        return out;
+    }
+    function destBadRender() {
+        const box = el('pr-dest-bad');
+        if (!box) return;
+        const bad = dests.filter(d => !d._removed && (d.problem || chanBadIds(d).length));
+        box.style.display = bad.length ? '' : 'none';
+        box.replaceChildren(...bad.map(d => {
+            const line = document.createElement('div');
+            // (its own problem: everywhere; a printer's channel: those printers)
+            const whole = d.problem && !chanProblem(d);
+            const who = whole ? [] : chanBadIds(d).map(id => id === window.PUSHRAKER_PRINTER ? ((state && state.name) || printerName(id)) : printerName(id));
+            line.append(`Destination ${d.name || defaultDestName(d.type)} disabled${who.length ? ' for ' + who.join(', ') : ''}, `);
+            const a = document.createElement('a');
+            a.role = 'button';
+            a.tabIndex = 0;
+            a.textContent = 'check configuration';
+            a.title = d.problem || (who.length ? 'A channel (topic, recipients) is missing or invalid for ' + who.join(', ') : '');
+            // (another printer's channel: its row's box outlined here)
+            const go = () => { openDest(d.id); if (d.problem) destProblemOutline(d); who.forEach(n => chanBad(d.id, n)); };
+            a.onclick = go;
+            a.onkeydown = e => { if (e.key === 'Enter') go(); };
+            line.append(a);
+            return line;
+        }));
+    }
     function destOutline(d) {
         document.querySelectorAll('#ds-form .nt-live-bad, #ds-type.nt-live-bad').forEach(n => n.classList.remove('nt-live-bad'));
+        if (d && !destMissing(d) && d.problem) { destProblemOutline(d); return; }
         if (!d || !destMissing(d) || !destBad) return;
         const input = el(destBad);
         if (!input) return;
@@ -5330,6 +5915,7 @@
         // refused save named for this destination shows now
         document.querySelectorAll('#ds-form .nt-live-bad').forEach(n => n.classList.remove('nt-live-bad'));
         if (d && destBadLater && destBadLater.dest === d.id) { const id = destBadLater.id; destBadLater = null; setTimeout(() => outlineInput(id), 0); }
+        if (d && d.problem) setTimeout(() => destProblemOutline(d), 0);
         el('ds-none').hidden = !!d;
         el('ds-form').hidden = !d;
         el('ds-heading').textContent = d ? (d.name || defaultDestName(d.type)) : 'Destinations';
@@ -5379,6 +5965,7 @@
             webhook_url: k === 'webhook' ? v('nt-wh-url') : ''
         };
         el('ds-heading').textContent = d.name || defaultDestName(d.type);
+        dpNudge();
     }
     // The Destinations tabs: one each (a green dot when set up and on),
     // then Add destination
@@ -5418,24 +6005,28 @@
             // red; else a stretch for each printer, by name from the top:
             // green, some notification of it sends here; amber, none does
             const segs = destByPrinter(d.id);
-            const missing = destMissing(d);
-            const lineKey = d._removed ? '' : missing ? 'off' : segs.map(s => s.used === null ? '-' : s.used ? '1' : '0').join('');
+            // (a problem with this printer's channel: its stretch red only)
+            const badIds = destMissing(d) ? [] : chanBadIds(d);
+            const missing = destMissing(d) || (chanProblem(d) ? '' : d.problem) || '';
+            segs.forEach(s => { s.bad = badIds.includes(s.id); });
+            const lineKey = d._removed ? '' : missing ? 'off' : segs.map(s => s.bad ? 'x' : s.used === null ? '-' : s.used ? '1' : '0').join('');
             // (className was just set: the line's class again each time)
             b.classList.toggle('ds-line', !!lineKey);
             if (b.dataset.name !== name || b.dataset.line !== lineKey) {
                 b.dataset.name = name;
                 b.dataset.line = lineKey;
                 b.textContent = name;
-                const col = s => s.used === null ? '#5c6370' : s.used ? '#4caf50' : '#f2b705';
+                const col = s => s.bad ? '#e5484d' : s.used === null ? '#5c6370' : s.used ? '#4caf50' : '#f2b705';
                 const n = segs.length || 1;
                 b.style.setProperty('--ds-line', missing ? '#e5484d' : 'linear-gradient(to bottom, '
                     + segs.map((s, i) => `${col(s)} ${(i * 100 / n).toFixed(2)}% ${((i + 1) * 100 / n).toFixed(2)}%`).join(', ') + ')');
                 b.title = !lineKey ? '' : missing ? 'Not set up'
-                    : segs.map(s => (s.name ? s.name + ': ' : '') + (s.used === null ? 'loading' : s.used ? 'in use' : 'no notification goes here')).join('\n');
+                    : segs.map(s => (s.name ? s.name + ': ' : '') + (s.bad ? 'not set up' : s.used === null ? 'loading' : s.used ? 'in use' : 'no notification goes here')).join('\n');
             }
         });
         have.forEach(b => b.remove());
         add.disabled = dests.length >= ((state.meta && state.meta.max_destinations) || 20);
+        destBadRender();
         navWhere();
     }
     function openDest(id) {
@@ -5507,9 +6098,7 @@
     el('ds-remove').onclick = async () => {
         const d = curDest();
         if (!d) return;
-        if (!await confirmDanger(`⚠️ Remove ${d.name || 'this destination'}?`,
-            'Its notifications stop going there once you Save & Apply.', 'Remove')) return;
-        if (curDest() !== d) return;
+        // (confirmed at Save & Apply, with any others)
         if (!d._orig) {
             // Never saved: nothing to wait for
             dests = dests.filter(x => x !== d);
@@ -5582,9 +6171,13 @@
             pstat(el('me-head'), { connected: true, enabled: !!data.enabled });
         }
         el('nt-enabled').checked = data.enabled;
+        enableNudge();
         if (flashEnable) {
             flashEnable = false;
             glowEnable();
+            // Standalone: as a new install on a printer, Add destination
+            // glows too while there's none
+            if (window.PUSHRAKER_PRINTER) agreed.then(() => setTimeout(() => { if (!dests.length) glowAdd(); }, 0));
         }
         // The destinations: each its own copy; the form shows one at a time
         // Standalone: this printer's address (the host's, saved there)
@@ -5846,10 +6439,9 @@
         storeDest();
         const live = dests.filter(d => !d._removed);
         if (enabled && !live.some(d => d.enabled)) fail(live.length ? 'No destinations enabled.' : 'No destinations set up: add one under Destinations.');
-        live.filter(d => d.enabled).forEach(d => {
-            const why = destMissing(d);
-            if (why && strict) { curId = d.id; loadDest(d); renderDestNav(); showTab('dest'); destOutline(d); fail(`${d.name}: ${why}`); }
-        });
+        // A destination not fully set up is saved as it is (not sent to
+        // until it's fixed: said above the buttons, its field outlined)
+        if (strict) live.filter(d => d.enabled).forEach(d => { if (d.id === curId) destOutline(d); });
         const rows = {};
         const kindOf = {};
         live.forEach(d => { kindOf[d.id] = destKind(d.type); });
@@ -5868,7 +6460,7 @@
         });
         // A destination a notification goes to needs each printer's topic
         // (ntfy) or recipients (email), and the System notifications' own
-        if (strict) { const cm = chanMissing(); if (cm) fail(cm); }
+        if (strict) chanMissing();      // (outlined; saved as it is)
         // Each notification's template: the whole of an edited one (what
         // equals the default is dropped on save), null for the default
         const templates = {};
@@ -6126,9 +6718,8 @@
         try {
             const v = await api('/server/pushraker/printer');
             el('pf-tab').style.display = '';
-            // The printer's own things on its page: the harness, and the
-            // print-end macros (added or removed there, with consent)
-            el('pf-panel').append(el('mx-wrap'));
+            // The printer's own harness on its page (the print-end macros
+            // stay on General, as standalone's)
             pfRender(v);
             return v;
         } catch (e) { return null; }
@@ -6148,10 +6739,63 @@
         then();
     }
     // Standalone's question when a printer is added, as it is
-    function pfAskMacros(name) {
+    // Onboarding on the printer itself (a new install): what to ask
+    // about (window.Onboard asks), then doing what was said yes to
+    async function pfOnboardInfo(name, model, macros) {
+        const info = { name, model, macros };
+        try {
+            const d = await api('/server/pushraker/extensions');
+            info.plugins = (d.extensions || []).filter(x => x.kind === 'plugin' && !x.installed && !x.third_party && x.needed && x.id !== 'helixscreen')
+                .map(x => ({ id: x.id, name: x.name, installed: false }));
+        } catch (e) { info.plugins = []; }
+        try {
+            const st = await api('/server/pushraker/screen');
+            info.helixscreen = !!(st.helixscreen && !st.added && !st.other && !st.by_hand);
+        } catch (e) { info.helixscreen = false; }
+        return info;
+    }
+    // say(line): the console. false: something failed (said)
+    async function pfOnboardDo(ans, info, say) {
+        let ok = true;
+        if (ans.macros) {
+            try {
+                await api('/server/pushraker/macros', 'POST', { action: 'add', restart: false });
+                say('Macros added');
+            } catch (e) { ok = false; say(`!! Macros: ${e.message}`); }
+        }
+        for (const id of ans.plugins) {
+            const x = (info.plugins || []).find(y => y.id === id) || { id, name: id };
+            try {
+                const rd = await api('/server/pushraker/extensions', 'POST', { action: 'ready' });
+                if (rd && rd.error) throw new Error(rd.error);
+                say(`Downloading the ${x.name} plugin…`);
+                const r = await api('/server/pushraker/extensions', 'POST', { action: 'install', id });
+                if (r.error) throw new Error(r.error);
+                (r.log && r.log.length ? r.log : [`Installed ${x.name}`]).forEach(say);
+                if (r.restart) say('It takes effect when Klipper starts');
+            } catch (e) { ok = false; say(`!! ${x.name}: ${e.message}`); }
+        }
+        if (ans.helixscreen) {
+            try {
+                await api('/server/pushraker/screen', 'POST', { action: 'add' });
+                say('HelixScreen: Pushraker\'s settings added to its screen');
+            } catch (e) { ok = false; say(`!! HelixScreen: ${e.message}`); }
+        }
+        if (ans.macros) {
+            // Last: Klipper restarted, the macros in effect
+            try {
+                const r = await api('/server/pushraker/macros', 'POST', { action: 'restart' });
+                say(r.restarted ? 'Restarting Klipper' : 'Macros take effect when Klipper restarts');
+            } catch (e) { say(`!! Klipper not restarted: ${e.message}`); }
+        }
+        return ok;
+    }
+    // The question box (yes, or Skip for now), as standalone's ask()
+    function pfAsk(title, html, yesText) {
         return new Promise(resolve => {
-            el('pf-mq-title').textContent = 'Adding printer ' + name;
-            el('pf-mq-text').innerHTML = `${esc(name)} requires added macros to take a picture of completed or cancelled prints. <a href="https://github.com/noon92/pushraker/blob/main/docs/guide.md#print-end-macros" target="_blank" rel="noopener">Learn more</a>`;
+            el('pf-mq-title').textContent = title;
+            el('pf-mq-text').innerHTML = html;
+            el('pf-mq-yes').textContent = yesText;
             const box = el('pf-mq');
             const done = v => { box.classList.remove('open'); resolve(v); };
             el('pf-mq-yes').onclick = () => done(true);
@@ -6172,8 +6816,8 @@
             const box = document.createElement('div');
             box.setAttribute('role', 'dialog');
             box.setAttribute('aria-modal', 'true');
-            box.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.75);display:flex;align-items:center;justify-content:center;z-index:1000;padding:20px';
-            box.innerHTML = '<div style="background:#2d2d2d;color:#e0e0e0;border-radius:8px;padding:22px;max-width:460px;width:100%;font:14px/1.5 -apple-system,BlinkMacSystemFont,\'Segoe UI\',Roboto,sans-serif">'
+            box.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.75);display:flex;align-items:center;justify-content:center;z-index:1000;padding:20px;overflow-y:auto';
+            box.innerHTML = '<div style="background:#2d2d2d;color:#e0e0e0;border-radius:8px;padding:22px;max-width:460px;width:100%;max-height:calc(100vh - 40px);max-height:calc(100dvh - 40px);overflow-y:auto;overscroll-behavior:contain;font:14px/1.5 -apple-system,BlinkMacSystemFont,\'Segoe UI\',Roboto,sans-serif">'
                 + '<h3 style="margin:0 0 12px;font-size:16px;color:#fff">Before you start</h3>'
                 + '<p style="margin:0 0 1.5em">Pushraker is free software, provided as is. Pushraker comes with no warranty of any kind. Use it at your own risk. Its authors aren\'t responsible for damage to your printer or anything else, including failed prints or notifications that don\'t arrive.</p>'
             + '<p style="margin:0 0 10px"><b>Don\'t rely on it for safety.</b></p>'
@@ -6184,7 +6828,11 @@
             document.body.append(box);
             box.querySelector('[data-a="agree"]').focus();
             box.querySelector('[data-a="agree"]').onclick = async () => {
-                try { await post(); box.remove(); window.__agreedNow = true; done(); }
+                try {
+                    await post(); box.remove(); window.__agreedNow = true;
+                    try { sessionStorage.setItem('pushraker-agreed-now', '1'); } catch (e) { /* private window */ }
+                    done();
+                }
                 catch (e) { box.querySelector('p').textContent = 'Couldn\'t save that: ' + e.message; }
             };
             box.querySelector('[data-a="exit"]').onclick = () => {
@@ -6215,7 +6863,23 @@
     })();
     el('ab-debug-mb').addEventListener('input', () => markDirty());
     // The size is for debug logging: greyed while that is off
-    el('ab-debug').addEventListener('change', () => { const off = !el('ab-debug').checked; el('ab-debug-mb').disabled = off; el('ab-debug-mb').closest('.ab-mb').classList.toggle('off', off); });
+    // Debug logging turns on or off at once, without Save & Apply: its log
+    // can be gathered even while something keeps a save from going through
+    el('ab-debug').addEventListener('change', async () => {
+        const on = el('ab-debug').checked;
+        const mb = el('ab-debug-mb').value;     // (a size typed, not saved yet, stays)
+        el('ab-debug-mb').disabled = !on; el('ab-debug-mb').closest('.ab-mb').classList.toggle('off', !on);
+        try {
+            dbgShow(await api('/server/pushraker/logging', 'POST', { debug: on }));
+            el('ab-debug-mb').value = mb;
+            el('pr-status').textContent = `Debug logging ${on ? 'on' : 'off'}`;
+        } catch (e) {
+            el('ab-debug').checked = !on;
+            el('ab-debug-mb').disabled = on; el('ab-debug-mb').closest('.ab-mb').classList.toggle('off', on);
+            showError(`Debug logging: ${e.message}`);
+        }
+        markDirty();
+    });
     // Standalone: one notice for the whole install (its own, not each printer's)
     const agreeSa = body => fetch('/api/agree', body ? { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: '{}' } : { credentials: 'same-origin' }).then(r => r.json());
     if (!window.PUSHRAKER_EMBED) agreeGate(() => window.PUSHRAKER_PRINTER ? agreeSa() : api('/server/pushraker/agree'), () => window.PUSHRAKER_PRINTER ? agreeSa(true) : api('/server/pushraker/agree', 'POST', {}));
@@ -6232,6 +6896,11 @@
             was: savedUni, rows: uniPayload().rows, channels: Object.assign({}, state.system_channels || {}),
             tpl: Object.fromEntries(UNIVERSAL_ROWS.filter(k => tplEdits[k]).map(k => [k, tplEdits[k]]))
         } : null;
+        // Pushraker's own notifications as they are on the page now (no
+        // printer's: a kept page doesn't hold them, and opening one
+        // without them emptied them all, and the next save wiped them)
+        const uniAll = SA ? uniPayload() : null;
+        const wasSavedUni = savedUni;
         // This printer's page as it is, to come back to
         storeDest();
         ctxs[from] = {
@@ -6254,10 +6923,36 @@
         saPlace(id);
         hooks = null;
         for (const k of Object.keys(imgCache)) delete imgCache[k];
+        // (the editor's values are this printer's: not the last one's)
+        for (const k of Object.keys(catalogues)) delete catalogues[k];
         if (kept) {
             delete ctxs[id];
-            render(Object.assign({}, kept.server, kept.page, { meta: kept.server.meta, destinations: live }));
+            const page = Object.assign({}, kept.page);
+            if (uniAll) {
+                page.rows = Object.assign({}, uniAll.rows, kept.page.rows);
+                page.templates = Object.assign({}, uniAll.templates, kept.page.templates);
+                page.system_channels = uniAll.channels;
+            }
+            render(Object.assign({}, kept.server, page, { meta: kept.server.meta, destinations: live }));
             saved = kept.saved; savedTpl = kept.savedTpl; savedCustoms = kept.savedCustoms; savedState = kept.server;
+            // What Discard goes back to: this printer's page as it was
+            // loaded, but Pushraker's own notifications as they are saved
+            // now (saved from another printer's page since, Discard here
+            // brought the old ones back, and the next save wrote them
+            // over the new for every printer)
+            if (uniAll) {
+                let sys = null;
+                try { sys = JSON.parse(wasSavedUni); } catch (e) { sys = null; }
+                if (sys && sys.rows) {
+                    savedState = Object.assign({}, kept.server);
+                    savedState.rows = Object.assign({}, kept.server.rows, sys.rows);
+                    savedState.templates = Object.assign({}, kept.server.templates, sys.templates);
+                    savedState.system_channels = sys.channels;
+                }
+            }
+            // (Add to all / Remove from all, pressed on a destination's tab
+            // meanwhile, changed the kept page's copies: theirs too)
+            (kept.page.custom || []).forEach((c, i) => { if (kept.customs[i] && c && c.to) kept.customs[i].to = c.to; });
             customs = kept.customs; renderCustomRows();
             queued = kept.queued;
             fieldSnap = new Map(kept.snap.map(([p, v]) => [nodeAt(p), v]).filter(x => x[0]));
@@ -6296,7 +6991,7 @@
         hxLoad();
         const tab = toTab || (kept ? kept.tab : (document.querySelector('.tb-tab.on[data-tab]') || { dataset: { tab: 'general' } }).dataset.tab);
         showTab(tab === 'dest' && !dests.length ? 'general' : tab);
-        if (!toTab && firstVisit()) glowEnable();
+        if ((!toTab || toTab === 'general') && firstVisit()) { glowEnable(); if (!dests.length) agreed.then(() => setTimeout(glowAdd, 0)); }
         markDirty();
         switching = false;
     }
@@ -6338,14 +7033,18 @@
             runEnd('Not saved', false);
             return;
         }
-        // Plugins removed from this printer: one box for all of them
-        const pxGone = queued.filter(q => q.kind === 'plugin' && q.action === 'remove');
-        if (pxGone.length && !await confirmDanger(`⚠️ Remove ${pxGone.map(q => q.name).join(', ')}?`,
-            pxGone.some(q => q.needed) ? `Notifications from ${pxGone.length > 1 ? 'these plugins' : 'this plugin'} stop.` : 'Deleted from the printer.', 'Remove')) return;
+        // What this save does that can't be taken back: one box,
+        // Save & Apply behind the countdown, Go back saves nothing
+        // (decided 21 Dec: confirmed here, never when queued)
+        if (!await saveWarnings(home ? H : null)) return;
         try { payload = collect(meDirty); } catch (e) { showError(e.message); return; }
+        // A destination added or changed: after the save, notifications
+        // off on every printer are offered on (enableAsk)
+        let destTouched = false;
+        try { destTouched = JSON.stringify(collect(false).destinations || []) !== JSON.stringify(JSON.parse(saved).destinations || []); } catch (e) { destTouched = false; }
         // Every printer's topics and recipients, before anything is sent
         // (this printer's page unchanged, another's or a destination's changed)
-        { const cm = chanMissing(); if (cm) { showError(cm); return; } }
+        chanMissing();      // (outlined; saved as it is, said after)
         // This printer, then every other one with changes (the same
         // destinations for all: they're shared)
         const jobs = meDirty ? [{ id: me, payload, queued }] : [];
@@ -6362,11 +7061,13 @@
         if (!home && !jobs.length && !dbg && !upa && !pf && !hk && !uni) { el('pr-status').textContent = 'Nothing to save'; return; }
         // Not ready (a Pushraker setting that can't be used): why, right of
         // Save & Apply
-        if (home && !await H.ready(t => { el('pr-status').innerHTML = `<span style="color:var(--error)">⚠️ Not saved: ${esc(t)}</span>`; })) return;
+        if (home && !await H.ready(t => { el('pr-status').innerHTML = `<span style="color:var(--error)">⚠️ Not saved: ${esc(t)}</span>`; }, true)) return;
         // Setting up the printer: the macros question before anything runs
         const setup = pf && !!(pfView && pfView.needed);
         const pd = (pfView && pfView.detected) || {};
-        const wantMacros = setup ? await pfAskMacros(el('nt-name').value.trim() || pd.name || pd.model || 'This printer') : false;
+        // ...onboarding's questions, all before anything runs
+        const obInfo = setup ? await pfOnboardInfo(el('nt-name').value.trim() || pd.name || pd.model || 'This printer', pd.model || '', true) : null;
+        const ob = setup ? await Onboard.ask(obInfo, pfAsk) : null;
         const many = jobs.length > 1 || home || ((dbg || upa || hk || (pf && !setup)) && jobs.length > 0);
         busy(true, 'Saving…');
         runStart('Save & Apply', 'Saving...');
@@ -6390,12 +7091,12 @@
                 showConsole(lines);
                 if (j.error) throw new Error(j.error);
                 if (j.view) pfRender(j.view);
-                if (wantMacros) {
-                    try {
-                        await api('/server/pushraker/macros', 'POST', { action: 'add' });
-                        lines.push('Macros added. They take effect when Klipper restarts.');
-                    } catch (e) { ok = false; lines.push(`!! Macros: ${e.message}`); }
-                    showConsole(lines);
+                if (ob) {
+                    // Onboarding: what was said yes to, in this console
+                    if (!await pfOnboardDo(ob, obInfo, l => { lines.push(l); showConsole(lines); })) ok = false;
+                    // (after the reload: Add destination glows, nothing
+                    // asked again)
+                    try { sessionStorage.setItem('pushraker-onboarded', '1'); } catch (e) { /* private window */ }
                 }
                 after = after || location.pathname;   // the page again, with it
             } catch (e) { ok = false; lines.push(`!! Printer harness: ${e.message}`); showConsole(lines); }
@@ -6464,7 +7165,9 @@
                     ok = ok && left;
                 }
                 say(left ? 'Settings saved and applied.' : 'Settings saved and applied, except the above.');
-                if (job.id === me) queued = [];
+                if (job.id === me) queued = left ? [] : (runQueued.failed || []).slice();
+                // (another printer's page isn't kept once it's saved: said, so it's done again there)
+                else if (!left) say(`!! ${name}: what failed above isn't waiting any more. Do it again on ${name}'s page.`);
             } catch (e) {
                 ok = false;
                 say(`!! ${many ? name + ': ' : ''}${e.message}`);
@@ -6514,13 +7217,108 @@
         }
         showConsole(lines);
         if (H && !after) H.reload();
+        // The banner as things are now (a plugin just added, say)
+        if (!after) try { pxBanner(); } catch (e) { /* the next load */ }
+        // Standalone: the menu's status lines at once, not at the next poll
+        if (!after && window.__statLines) window.__statLines();
         if (after) {
-            el('pr-run-close').onclick = () => { closing = true; location.href = after; };
+            // (something failed and edits are still unsaved: the browser's
+            // own "leave this page?" asks first, as on any other way out)
+            el('pr-run-close').onclick = () => { if (ok || !dirtyPrinters().length) closing = true; location.href = after; };
         }
         markDirty();
+        if (ok && destTouched && !after) afterClose.push(enableAsk);
         el('pr-status').textContent = ok ? 'Saved and applied' : (lines.some(l => !l.startsWith('!! ')) ? 'Saved, with errors' : '');
         runEnd(ok ? 'Done' : (lines.some(l => !l.startsWith('!! ')) ? 'Saved, with errors' : 'Not saved'), ok);
+        // Other printers saved: read again (their channels' problems show
+        // on this page's destination lines and above the buttons)
+        if (window.PUSHRAKER_PRINTER) loadOthers();
         busy(false);
+    }
+
+    // A destination saved, ready to send to, and every printer's
+    // notifications off: "Notifications disabled" (one printer: "...for
+    // <name>"), the printers ticked, Enable now or Continue without
+    // enabling (decided 20 Dec)
+    async function enableAsk() {
+        if (!dests.some(d => !d._removed && d.enabled && !destMissing(d))) return;
+        let ps;
+        if (Array.isArray(window.PUSHRAKER_PRINTERS)) {
+            try { ps = ((await (await fetch('/api/printers', { credentials: 'same-origin' })).json()).printers || []).map(p => ({ id: p.id, name: p.name, enabled: !!p.enabled })); }
+            catch (e) { return; }
+        } else ps = [{ id: '', name: (state && state.name) || 'This printer', enabled: el('nt-enabled').checked }];
+        if (!ps.length || ps.some(p => p.enabled)) return;
+        const pick = await enableBox(ps);
+        if (!pick.length) return;
+        runStart('Enable notifications', 'Enabling…');
+        const lines = [];
+        let ok = true;
+        for (const p of pick) {
+            try {
+                await apiAt(p.id, '/server/pushraker/config', 'POST', { enabled: true });
+                lines.push(`${p.name}: notifications enabled`);
+            } catch (e) { ok = false; lines.push(`!! ${p.name}: ${e.message}`); }
+            showConsole(lines);
+        }
+        const me = window.PUSHRAKER_PRINTER || '';
+        if (pick.some(p => p.id === me)) try { render(await api('/server/pushraker/config')); } catch (e) { /* the next load shows it */ }
+        if (window.PushrakerHome) window.PushrakerHome.reload();
+        if (window.__statLines) window.__statLines();
+        runEnd(ok ? 'Done' : 'Not all enabled', ok);
+    }
+    function enableBox(ps) {
+        return new Promise(resolve => {
+            let m = el('en-modal');
+            if (!m) {
+                m = document.createElement('div');
+                m.className = 'pr-modal';
+                m.id = 'en-modal';
+                m.setAttribute('role', 'dialog');
+                m.setAttribute('aria-labelledby', 'en-title');
+                m.innerHTML = '<div class="pr-modal-box"><h3 id="en-title"></h3><div id="en-body"></div><div class="pr-buttons"><button type="button" class="btn btn-save" id="en-yes">Enable now</button><button type="button" class="btn btn-secondary" id="en-no">Continue without enabling</button></div></div>';
+                document.body.append(m);
+            }
+            const one = ps.length === 1;
+            el('en-title').textContent = one ? `Notifications disabled for ${ps[0].name}` : 'Notifications disabled';
+            el('en-body').innerHTML = one ? '' : '<p>Enable notifications is off for the following printers:</p><div class="rs-list">'
+                + ps.map((p, i) => `<label><input type="checkbox" data-en="${i}" checked> <span><b>${esc(p.name)}</b></span></label>`).join('') + '</div>';
+            const close = v => { m.classList.remove('open'); el('en-yes').onclick = el('en-no').onclick = null; resolve(v); };
+            el('en-yes').onclick = () => close(one ? ps : ps.filter((p, i) => el('en-body').querySelector(`[data-en="${i}"]`).checked));
+            el('en-no').onclick = () => close([]);
+            m.classList.add('open');
+            el('en-yes').focus();
+        });
+    }
+
+    // Save & Apply's one confirmation (false: the user went back): the
+    // printers removed and plugins uninstalled on standalone's tabs, then
+    // this page's destinations removed, incoming webhooks deleted and
+    // plugins uninstalled
+    async function saveWarnings(H) {
+        const P = window.SaveWarn.plural;
+        const groups = H ? await H.warnings() : [];
+        const goneDests = dests.filter(d => d._removed && d._orig).map(d => d.name || defaultDestName(d.type));
+        if (goneDests.length) groups.push({ title: P(goneDests, 'Remove destination', 'Remove destinations'), names: goneDests });
+        // This printer's queue and every other printer's kept one (all are
+        // saved; standalone), each name with its printer's when several
+        const me = window.PUSHRAKER_PRINTER || '', gone = H ? H.removing() : new Set();
+        const qs = [[me, queued], ...Object.entries(ctxs).filter(([id]) => id !== me && !gone.has(id)).map(([id, c]) => [id, c.queued || []])];
+        const pick = f => {
+            const hit = qs.map(([id, q]) => [id, q.filter(f)]).filter(([, q]) => q.length);
+            return hit.flatMap(([id, q]) => q.map(x => ({ ...x, at: hit.length > 1 || id !== me ? printerName(id) : '' })));
+        };
+        const named = xs => xs.map(x => x.at ? `${x.name} (${x.at})` : x.name);
+        const goneHooks = named(pick(q => q.kind === 'hook-del'));
+        if (goneHooks.length) groups.push({ title: P(goneHooks, 'Delete incoming webhook', 'Delete incoming webhooks'), names: goneHooks, note: 'A new one gets a new URL.' });
+        const pxGone = pick(q => q.kind === 'plugin' && q.action === 'remove');
+        if (pxGone.length) groups.push({ title: P(pxGone, 'Uninstall plugin', 'Uninstall plugins'), names: named(pxGone),
+            note: 'All ' + P(pxGone, 'its', 'their') + ' data goes with ' + P(pxGone, 'it', 'them') + ' (settings, links).' + (pxGone.some(q => q.id === 'helixscreen') ? ' Pushraker is removed from HelixScreen on the printer\'s screen.' : '')
+                + (pxGone.some(q => q.needed) ? ` Notifications from ${P(pxGone, 'this plugin', 'these plugins')} stop.` : '') });
+        // Pushraker taken off this printer's HelixScreen (its Settings)
+        const scrGone = pick(q => q.kind === 'screen' && q.action === 'remove');
+        if (scrGone.length) groups.push({ title: 'Remove Pushraker from HelixScreen', names: scrGone.map(x => x.at || printerName(me) || 'This printer') });
+        if (!groups.length) return true;
+        return confirmDanger('⚠️ Save these changes?', '', 'Save & Apply', window.SaveWarn.box(groups), false, null, 'Go back');
     }
 
     // Every destination that's on, or one (its tab's Send Test)
@@ -6549,7 +7347,11 @@
                 let okAll = true;
                 for (const p of all) {
                     const mine = p.id === window.PUSHRAKER_PRINTER;
-                    const body = mine ? payload : Object.assign({}, (ctxs[p.id] && ctxs[p.id].page) || {},
+                    // (another printer's unsaved changes: kept since its
+                    // page was open, or made on this destination's
+                    // Printers table, such as its topic)
+                    const theirs = (ctxs[p.id] && ctxs[p.id].page) || (others[p.id] && others[p.id].page) || {};
+                    const body = mine ? payload : Object.assign({}, theirs,
                         { destinations: payload.destinations, dest: only });
                     lines.push(`— ${printerName(p.id)} —`);
                     try {
@@ -6599,6 +7401,9 @@
     async function load() {
         try {
             render(await api('/server/pushraker/config'));
+            // Standalone: the other printers' notifications and channels
+            // (their destination problems show here too), in the background
+            if (window.PUSHRAKER_PRINTER) loadOthers();
             // From the Pushraker page (standalone): a destination, or a new one
             const m = /^#dest=(.*)$/.exec(location.hash);
             if (m) {
@@ -6659,12 +7464,10 @@
     // Backup: Pushraker's own settings and the destinations, then each
     // printer's parts (as Reset lays them out: a grid with several
     // printers, a list with one)
-    const BK_COLS = [['general', 'General', 'General settings'],
-        ['buttons', 'Buttons', 'Buttons/links'],
-        ['stock', 'Stock', 'Stock notifications'],
-        ['custom', 'Custom', 'Custom notifications']];
-    const BK_OWN = 'Notification history size, debug logging, update checks, System notifications';
-    const bkPart = k => (BK_COLS.find(c => c[0] === k) || [k, k, k])[2];
+    const BK_COLS = [['general', 'General'], ['buttons', 'Buttons'], ['stock', 'Stock'], ['custom', 'Custom']]
+        .map(([k, t]) => [k, t, Restore.PARTS[k]]);
+    const BK_OWN = Restore.OWN;
+    const bkPart = k => Restore.PARTS[k] || k;
     function bkWhatHtml(on) {
         const ps = bkPrinters(), c = on ? ' checked' : '';
         const item = (k, t, sub) => `<label><input type="checkbox" data-pk="${k}"${c}> <span><b>${t}</b><small>${sub}</small></span></label>`;
@@ -6724,9 +7527,11 @@
     async function bkPlugins() {
         const { list, harnesses } = await bkPlugList();
         return {
-            plugins: list.filter(x => x.installed).map(x => ({ id: x.id, name: x.name, kind: x.kind, version: x.version || '',
+            plugins: list.filter(x => x.installed).map(x => ({ id: x.id, name: x.name, kind: x.kind, version: x.version || '', held: !!x.held, build: x.build || '',
                 third_party: !!x.third_party, source: x.third_party ? (x.source || x.url || '') : '', uploaded: bkUploaded(x),
                 auto: x.auto === undefined ? null : !!x.auto,
+                // its own settings
+                options: Object.fromEntries((x.options || []).map(o => [o.id, o.value])),
                 on: x.id === 'helixscreen' || !Array.isArray(x.printers) ? null : x.printers.filter(e => e.fits && e.on).map(e => e.name),
                 // (every printer it could be on then: a printer added since is left alone)
                 known: x.id === 'helixscreen' || !Array.isArray(x.printers) ? null : x.printers.filter(e => e.fits).map(e => e.name) })),
@@ -6865,7 +7670,6 @@
     };
     // About › Diagnostics: made by this printer's pushraker, downloaded
     // here (and shared through the device, where it can); never sent
-    let abFile = null;
     if (window.PUSHRAKER_PRINTER) el('ab-per-printer').hidden = false;
     // Standalone: every printer's, gathered by the host as a job
     // Printers that couldn't be gathered, and why: kept until the next
@@ -6875,12 +7679,6 @@
         if (!list || !list.length) return;
         f.textContent = list.map(x => '⚠️ ' + x).join('\n');
         f.style.display = '';
-    }
-    // Done: the bar full and "Ready" while the file comes to the browser
-    function ready() {
-        const bar = el('ab-bar');
-        bar.value = 100; bar.style.display = '';
-        el('ab-status').textContent = 'Ready';
     }
     // What to download: everything (the default), or Pushraker alone;
     // standalone with several printers: one printer too (with Pushraker,
@@ -6903,33 +7701,101 @@
     }
     // Cancel, by the bar: the gathering stopped (standalone: its job; on
     // the printer: the answer dropped), nothing downloaded
-    let diagStop = null, diagAbort = null;
+    let diagStop = null;
     el('ab-cancel').onclick = e => {
         e.preventDefault();
         el('ab-cancel').style.display = 'none';
         if (diagStop) diagStop();
-        if (diagAbort) diagAbort();
+        diagEnd('Cancelled');
     };
-    async function diagAll(show, only) {
-        const r = await fetch('/api/diagnostics', { method: 'POST', credentials: 'same-origin',
-            headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(only ? { printer: only } : {}) });
-        if (!r.ok) throw new Error(`HTTP ${r.status}`);
-        const jid = (await r.json()).job;
-        diagStop = () => fetch(`/api/jobs/${jid}`, { method: 'DELETE', credentials: 'same-origin' });
+    // The finished download (21 Dec): built in the background, kept 24
+    // hours; its link here (and in the Diagnostics ready notification)
+    async function diagInfo() {
+        try {
+            if (SA) { const r = await fetch('/api/diagnostics/info', { credentials: 'same-origin' }); return r.ok ? (await r.json()).file : null; }
+            return (await api('/server/pushraker/diagnostics', 'POST', { action: 'file' })).file;
+        } catch (e) { return null; }
+    }
+    function diagShowFile(f) {
+        const box = el('ab-file');
+        box.hidden = !(f && f.name);
+        // The last run failed: said, even with an earlier file still kept
+        if (f && f.error) el('ab-status').textContent = '⚠️ ' + f.error;
+        if (!f || !f.name) return;
+        const a = el('ab-file-link');
+        a.href = f.path; a.textContent = 'Download'; a.setAttribute('download', f.name); a.title = f.name;
+        // "expires 23:10" today, "expires Tue 23:10" another day
+        const until = new Date((f.until || 0) * 1000);
+        const two = n => String(n).padStart(2, '0');
+        const day = until.toDateString() === new Date().toDateString() ? '' : until.toLocaleDateString(undefined, { weekday: 'short' }) + ' ';
+        el('ab-file-meta').textContent = ` ${(f.size / 1048576).toFixed(1)} MB · expires ${day}${two(until.getHours())}:${two(until.getMinutes())} `;
+        el('ab-share').hidden = !navigator.share;
+    }
+    async function diagRefresh() { diagShowFile(await diagInfo()); }
+    el('ab-file-del').onclick = async () => {
+        if (!await confirmDanger('⚠️ Delete the diagnostics file?', 'This cannot be undone.', 'Delete')) return;
+        try {
+            if (SA) await fetch('/api/diagnostics/info', { method: 'DELETE', credentials: 'same-origin' });
+            else await api('/server/pushraker/diagnostics', 'POST', { action: 'delete' });
+        } catch (e) { /* refreshed below */ }
+        el('ab-status').textContent = '';
+        diagRefresh();
+    };
+    el('ab-share').onclick = async () => {
+        const a = el('ab-file-link');
+        try {
+            const blob = await (await fetch(a.href, { credentials: 'same-origin' })).blob();
+            const file = new File([blob], a.getAttribute('download') || 'pushraker-diagnostics.zip', { type: 'application/zip' });
+            await navigator.share({ files: [file], title: file.name });
+        } catch (e) { /* cancelled, or no sharing here */ }
+    };
+    // Gathering, then Anonymizing, each with its percent; standalone, the
+    // printer it's on (the bar: all printers together)
+    let diagLive = false;
+    function diagShow(pct, stage, own, printer) {
+        if (!diagLive) return;
+        const bar = el('ab-bar');
+        bar.value = pct; bar.style.display = '';
+        const what = stage === 'anonymizing' ? 'Anonymizing' : 'Gathering';
+        const n = own == null ? pct : own;
+        el('ab-status').textContent = (printer && (window.PUSHRAKER_PRINTERS || []).length > 1 ? printer + ': ' : '') + `${what} ${n}%`;
+    }
+    function diagEnd(text) {
+        diagLive = false;
+        el('ab-bar').style.display = 'none';
+        el('ab-cancel').style.display = 'none';
+        el('ab-diag').disabled = false;
+        diagStop = null;
+        el('ab-status').textContent = text;
+        diagRefresh();
+    }
+    // Followed while this page is open (closing it changes nothing: the
+    // file and its notification come either way)
+    async function diagFollow(jid) {
+        diagLive = true;
+        el('ab-diag').disabled = true;
+        el('ab-cancel').style.display = '';
+        if (SA) diagStop = () => fetch(`/api/jobs/${jid}`, { method: 'DELETE', credentials: 'same-origin' });
+        else diagStop = () => api('/server/pushraker/diagnostics', 'POST', { action: 'cancel' });
         for (;;) {
-            await new Promise(res => setTimeout(res, 700));
-            const jr = await fetch(`/api/jobs/${jid}`, { credentials: 'same-origin' });
-            if (!jr.ok) throw new Error(jr.status === 401 ? 'Signed out: sign in again' : `HTTP ${jr.status}`);
-            const j = await jr.json();
-            if (j.progress) show(j.progress.done || 0, j.progress.stage, j.progress.percent, j.progress.printer);
-            if (j.progress) showFailed(j.progress.failed);
-            if (j.done) {
-                if (j.error) throw new Error(j.error);
-                ready();
-                const f = await fetch(`/api/diagnostics/${jid}`, { credentials: 'same-origin' });
-                if (!f.ok) throw new Error(`HTTP ${f.status}`);
-                return { name: j.result.name, blob: await f.blob() };
-            }
+            await new Promise(res => setTimeout(res, 1000));
+            if (!diagLive) return;
+            try {
+                if (SA) {
+                    const jr = await fetch(`/api/jobs/${jid}`, { credentials: 'same-origin' });
+                    if (!jr.ok) return diagEnd(jr.status === 401 ? '⚠️ Signed out: sign in again' : '');
+                    const j = await jr.json();
+                    if (j.progress) { diagShow(j.progress.done || 0, j.progress.stage, j.progress.percent, j.progress.printer); showFailed(j.progress.failed); }
+                    if (j.done) return diagEnd(j.error ? '⚠️ ' + j.error : '✓ Ready');
+                } else {
+                    const r = await api('/server/pushraker/diagnostics', 'POST', { action: 'progress' });
+                    diagShow(r.percent || 0, r.stage);
+                    if (!r.running) {
+                        const f = await diagInfo();
+                        return diagEnd(f && f.error ? '⚠️ ' + f.error : (f && f.name ? '✓ Ready' : ''));
+                    }
+                }
+            } catch (e) { /* tried again next second */ }
         }
     }
     el('ab-diag').onclick = async () => {
@@ -6937,75 +7803,42 @@
         if (b.disabled) return;
         const only = await choosePrinters();
         if (only === null) return;
-        b.disabled = true;
-        el('ab-share').style.display = 'none';
         el('ab-fail').style.display = 'none'; el('ab-fail').textContent = '';
-        const bar = el('ab-bar');
-        // Gathering, then Anonymizing, each with its percent; standalone,
-        // the printer it's on (the bar: all printers together)
-        // (an answer still on its way after Cancel or the end: not shown)
-        let live = true;
-        const show = (pct, stage, own, printer) => {
-            if (!live) return;
-            bar.value = pct; bar.style.display = '';
-            const what = stage === 'anonymizing' ? 'Anonymizing' : 'Gathering';
-            const n = own === undefined ? pct : own;
-            el('ab-status').textContent = (printer && (window.PUSHRAKER_PRINTERS || []).length > 1 ? printer + ': ' : '') + `${what} ${n}%`;
-        };
-        show(0);
-        const poll = setInterval(async () => {
-            try { const r = await api('/server/pushraker/diagnostics', 'POST', { action: 'progress' }); show(r.percent || 0, r.stage); } catch (e) { /* the download itself reports */ }
-        }, 700);
-        const stop = () => { live = false; clearInterval(poll); bar.style.display = 'none'; el('ab-cancel').style.display = 'none'; diagStop = diagAbort = null; };
-        el('ab-cancel').style.display = '';
+        // (a new one replaces the last: its file goes as this one starts)
+        diagShowFile(null);
+        diagLive = true;
+        diagShow(0);
         try {
-            let d, blob;
-            if (window.PUSHRAKER_PRINTER) {
-                clearInterval(poll);
-                const all = await diagAll(show, only);
-                stop();
-                blob = all.blob;
-                d = { name: all.name, size: blob.size };
+            if (SA) {
+                const r = await fetch('/api/diagnostics', { method: 'POST', credentials: 'same-origin',
+                    headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(only ? { printer: only } : {}) });
+                if (!r.ok) { let m = ''; try { m = (await r.json()).error.message; } catch (e) { m = ''; } throw new Error(m || `HTTP ${r.status}`); }
+                diagFollow((await r.json()).job);
             } else {
-                // Cancel: the answer isn't waited for any longer
-                d = await Promise.race([api('/server/pushraker/diagnostics', 'POST', only === '-' ? { only: 'pushraker' } : {}),
-                    new Promise((res, rej) => { diagAbort = () => {
-                        // The gathering itself stops too, at its next step
-                        api('/server/pushraker/diagnostics', 'POST', { action: 'cancel' }).catch(() => { /* gone already */ });
-                        rej(new Error('Cancelled'));
-                    }; })]);
-                clearInterval(poll);
-                ready();
-                live = false;
-                stop();
-                const bin = atob(d.data), bytes = new Uint8Array(bin.length);
-                for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-                blob = new Blob([bytes], { type: 'application/zip' });
+                await api('/server/pushraker/diagnostics', 'POST', only === '-' ? { action: 'start', only: 'pushraker' } : { action: 'start' });
+                diagFollow('');
             }
-            // Named by the time here, where the file is downloaded (the
-            // printer's or the server's clock is often in another zone)
-            const t = new Date(), two = n => String(n).padStart(2, '0');
-            const hm = two(t.getHours()) + two(t.getMinutes());
-            d.name = String(d.name || 'pushraker-diagnostics.zip')
-                .replace(/\d{4}-\d{2}-\d{2}-\d{4}(?=\.zip$)/, `${t.getFullYear()}-${two(t.getMonth() + 1)}-${two(t.getDate())}-${hm}`)
-                .replace(/\d{8}-\d{4}(?=\.zip$)/, `${t.getFullYear()}${two(t.getMonth() + 1)}${two(t.getDate())}-${hm}`);
-            abFile = new File([blob], d.name, { type: 'application/zip' });
-            const url = URL.createObjectURL(blob);
-            const a = document.createElement('a');
-            a.href = url; a.download = d.name;
-            document.body.appendChild(a); a.click(); a.remove();
-            setTimeout(() => URL.revokeObjectURL(url), 10000);
-            el('ab-status').textContent = `✓ Downloaded ${d.name} (${(d.size / 1048576).toFixed(1)} MB)`;
-            try { if (navigator.canShare && navigator.canShare({ files: [abFile] })) el('ab-share').style.display = ''; } catch (e) { /* no sharing here */ }
-        } catch (e) {
-            stop();
-            el('ab-status').textContent = e.message === 'Cancelled' ? 'Cancelled' : '⚠️ ' + e.message;
-        } finally { b.disabled = false; }
+        } catch (e) { diagEnd('⚠️ ' + e.message); }
     };
-    el('ab-share').onclick = async () => {
-        if (!abFile) return;
-        try { await navigator.share({ files: [abFile], title: abFile.name }); } catch (e) { /* cancelled */ }
+    // This page opened, or About opened again: the file there is, and a
+    // download still running, whichever tab or device started it (so it
+    // can be watched and cancelled from here)
+    const diagResume = async () => {
+        if (diagLive) return;
+        diagRefresh();
+        try {
+            if (SA) {
+                const r = await fetch('/api/diagnostics/info', { credentials: 'same-origin' });
+                const job = r.ok ? (await r.json()).job : '';
+                if (job && !diagLive) { diagShow(0); diagFollow(job); }
+            } else {
+                const r = await api('/server/pushraker/diagnostics', 'POST', { action: 'progress' });
+                if (r.running && !diagLive) diagFollow('');
+            }
+        } catch (e) { /* an older Pushraker */ }
     };
+    diagResume();
+    document.querySelectorAll('[data-tab="about"]').forEach(t => t.addEventListener('click', diagResume));
 
     // After Restore or Reset: what happened to each printer; OK reloads
     // the page (this printer's settings may have changed under it)
@@ -7049,27 +7882,30 @@
     // One printer: a list, the macros last
     const RS_LIST = ['general', 'buttons', 'stock', 'custom', 'macros'].map(k => RS_COLS.find(c => c[0] === k));
     const rsList = a => a.length > 1 ? a.slice(0, -1).join(', ') + ' and ' + a[a.length - 1] : a.join('');
-    const rsPortMoves = () => BK_SA && !rsInfo.docker && !!rsInfo.port && rsInfo.port !== RS_PORT;
+    const rsPortMoves = () => BK_SA && !rsInfo.docker && !rsInfo.port_fixed && !!rsInfo.port && rsInfo.port !== RS_PORT;
     const rsUrl = () => `${location.protocol}//${location.hostname}:${RS_PORT}`;
     function rsHtml() {
         const ps = bkPrinters();
         const item = (k, t, sub) => `<label><input type="checkbox" data-pk="${k}"> <span><b>${t}</b><small>${sub}</small></span></label>`;
-        const gen = [BK_SA ? 'address' : '', BK_SA && !rsInfo.docker ? 'port' : '', BK_SA ? 'password' : '',
+        const gen = [BK_SA ? 'address' : '', BK_SA && !rsInfo.docker && !rsInfo.port_fixed ? 'port' : '', BK_SA ? 'password' : '',
             'notification history size', 'debug logging', 'update checks', 'Pushraker\'s own notifications'].filter(Boolean).join(', ');
+        // In the tab list's order (decided 20 Dec); nothing ticked to start
         let h = '<label class="rs-every"><input type="checkbox" data-all> <span><b>Everything</b></span></label>'
             + '<div class="rs-sub">Pushraker</div>'
             + item('general', 'General', gen[0].toUpperCase() + gen.slice(1))
-            + '<div class="rs-warn" id="rs-w-port" hidden></div>';
+            + '<div class="rs-warn" id="rs-w-port" hidden></div>'
+            + item('plugins', 'Plugins and harnesses', 'All plugins uninstalled; harnesses back to Pushraker\'s releases');
+        if (BK_SA) h += item('tailscale', 'Tailscale', 'Site number and remote access addresses');
+        // One box: every printer's, and the system notifications'
+        h += item('history', 'Notification history', ps.length > 1 ? 'Every printer\'s, with the photos' : 'All of it, with the photos')
+            + item('logs', 'Log files', 'Deleted')
+            + item('destinations', 'Destinations', 'All of them, with their tokens and passwords');
+        if (ps.length) h += '<div class="rs-sub">Printers</div>';
         if (BK_SA) h += item('printers', 'Remove all printers', 'Every printer is removed from Pushraker')
-            + '<div class="rs-warn" id="rs-w-rm" hidden></div>'
-            + item('tailscale', 'Tailscale', 'Site number and remote access addresses');
-        h += item('destinations', 'Destinations', 'All of them, with their tokens and passwords')
-            + item('plugins', 'Plugins and harnesses', 'All plugins uninstalled; harnesses back to Pushraker\'s releases')
-            // One box: every printer's, and the system notifications'
-            + item('history', 'Notification history', ps.length > 1 ? 'Every printer\'s, with the photos' : 'All of it, with the photos');
+            + '<div class="rs-warn" id="rs-w-rm" hidden></div>';
         const cols = RS_COLS;
         if (ps.length > 1) {
-            h += '<div class="rs-sub" data-grid>Printers</div><table class="rs-grid" data-grid>'
+            h += '<table class="rs-grid" data-grid>'
                 + '<tr class="rs-grp"><th colspan="4"></th><th colspan="2"><span>Notifications</span></th></tr><tr><th></th>'
                 + cols.map(c => `<th${c[0] === 'stock' ? ' class="rs-nl"' : c[0] === 'custom' ? ' class="rs-nr"' : ''}><label><span>${c[1]}</span><input type="checkbox" data-col="${c[0]}"></label></th>`).join('') + '</tr>'
                 + ps.map(p => `<tr><td><label><input type="checkbox" data-row="${esc(p.id)}"> <span>${esc(p.name)}</span></label></td>`
@@ -7096,18 +7932,19 @@
         });
         return { pk, per, macros, ok: pk.size > 0 || Object.keys(per).length > 0 || macros.length > 0 };
     }
-    // Every box in step: a row's and a column's with their cells,
-    // Everything with all of them; the grid off when every printer goes
+    // Every box in step, and every one clickable: a row's and a column's
+    // with their cells, Everything with all of them. Remove all printers
+    // ticks every cell (a printer removed takes all of its own); a cell
+    // unticked unticks it (decided 20 Dec)
     function rsSync() {
         const root = el('rs-what');
         const cells = [...root.querySelectorAll('[data-c]')];
-        const rm = !!root.querySelector('[data-pk="printers"]:checked');
+        const rm = root.querySelector('[data-pk="printers"]');
+        if (rm && rm.checked && cells.some(x => !x.checked)) rm.checked = false;
         root.querySelectorAll('[data-row]').forEach(b => { const c = cells.filter(x => x.dataset.p === b.dataset.row); b.checked = c.length > 0 && c.every(x => x.checked); });
-        root.querySelectorAll('[data-col]').forEach(b => { const c = cells.filter(x => x.dataset.c === b.dataset.col); b.checked = c.length > 0 && c.every(x => x.checked); b.disabled = rm || !c.length; });
-        root.querySelectorAll('[data-grid]').forEach(g => g.classList.toggle('rs-off', rm));
-        root.querySelectorAll('[data-c], [data-row]').forEach(b => { b.disabled = rm; });
+        root.querySelectorAll('[data-col]').forEach(b => { const c = cells.filter(x => x.dataset.c === b.dataset.col); b.checked = c.length > 0 && c.every(x => x.checked); b.disabled = !c.length; });
         const pks = [...root.querySelectorAll('[data-pk]')];
-        root.querySelector('[data-all]').checked = pks.every(b => b.checked) && (rm || cells.every(b => b.checked));
+        root.querySelector('[data-all]').checked = pks.every(b => b.checked) && cells.every(b => b.checked);
     }
     function rsShow() {
         rsSync();
@@ -7135,6 +7972,9 @@
     }
     el('rs-open').onclick = async () => {
         if (!state) return;
+        // (a reset reloads the page: what's unsaved would go with it, unasked)
+        if (dirtyPrinters().length) { el('rs-status').textContent = '⚠️ Save or discard your changes first'; return; }
+        el('rs-status').textContent = '';
         rsMacros = {};
         rsInfo = {};
         if (BK_SA) {
@@ -7175,6 +8015,7 @@
         const root = el('rs-what'), t = e.target, d = t.dataset;
         const cells = [...root.querySelectorAll('[data-c]')];
         if ('all' in d) root.querySelectorAll('[data-pk], [data-c]').forEach(b => { b.checked = t.checked; });
+        else if (d.pk === 'printers') cells.forEach(b => { b.checked = t.checked; });
         else if (d.row !== undefined) cells.filter(b => b.dataset.p === d.row).forEach(b => { b.checked = t.checked; });
         else if (d.col) cells.filter(b => b.dataset.c === d.col).forEach(b => { b.checked = t.checked; });
         rsShow();
@@ -7220,12 +8061,17 @@
                 lines.push(`✓ ${who(id)}: macros removed (takes effect when the printer restarts)`);
             } catch (e) { lines.push(`⚠️ ${who(id)}: macros not removed: ${e.message}`); }
         }
-        if (w.pk.has('destinations')) {
+        // Destinations: standalone through Pushraker itself (every
+        // printer's notifications off with nothing to send to; works after
+        // every printer is removed, so it comes after that)
+        const rsDests = async () => {
             try {
-                const r = await bkApi(bkMe(), { how: 'reset_now', sections: ['destinations'] });
-                lines.push('✓ Destinations: reset', ...(r.notes || []));
+                const r = BK_SA ? await rsCall('/api/destinations/reset', 'POST', {})
+                    : await bkApi(bkMe(), { how: 'reset_now', sections: ['destinations'] });
+                lines.push('✓ Destinations: reset', ...((r && r.notes) || []));
             } catch (e) { lines.push('⚠️ Destinations: not reset: ' + e.message); }
-        }
+        };
+        if (w.pk.has('destinations') && !(BK_SA && w.pk.has('printers'))) await rsDests();
         if (w.pk.has('plugins')) {
             try {
                 // Standalone keeps plugins itself; on the printer, its Pushraker
@@ -7246,6 +8092,10 @@
                 }
             } catch (e) { lines.push('⚠️ Plugins and harnesses: ' + e.message); }
         }
+        if (w.pk.has('logs')) {
+            try { await api('/server/pushraker/logging', 'POST', { action: 'clear' }); lines.push('✓ Log files deleted'); }
+            catch (e) { lines.push('⚠️ Log files: ' + e.message); }
+        }
         if (w.pk.has('tailscale')) {
             try { await rsCall('/api/tailscale', 'POST', { action: 'reset' }); lines.push('✓ Tailscale: reset'); }
             catch (e) { lines.push('⚠️ Tailscale: not reset: ' + e.message); }
@@ -7254,7 +8104,8 @@
             try {
                 await api('/server/pushraker/universal', 'POST', { reset: true });
                 await api('/server/pushraker/history', 'POST', { action: 'keep', default: true });
-                await api('/server/pushraker/logging', 'POST', { debug: false });
+                // (About's debug logging and its size: General's)
+                await api('/server/pushraker/logging', 'POST', { debug: false, mb: 'default' });
                 try { await upCall({ action: 'auto', on: true }); } catch (e) { /* not checked from here */ }
                 if (BK_SA) {
                     await rsCall('/api/address', 'POST', { address: '' });
@@ -7282,6 +8133,7 @@
             // This page's printer is gone: OK leads to Pushraker's first page
             go.home = gone > 0;
         }
+        if (w.pk.has('destinations') && BK_SA && w.pk.has('printers')) await rsDests();
         // Last: Pushraker moves to its own port (this page stops answering)
         if (w.pk.has('general') && rsPortMoves()) {
             try {
@@ -7293,7 +8145,11 @@
         el('rs-modal').classList.remove('open');
         bkDone('Reset complete', lines, go);
     };
-    el('bk-restore').onclick = () => { if (state) { el('bk-file').value = ''; el('bk-file').click(); } };
+    el('bk-restore').onclick = () => {
+        // (said before a file is picked and its choices made, not after)
+        if (dirtyPrinters().length) { bkSay('⚠️ Save or discard your changes first'); return; }
+        if (state) { el('bk-file').value = ''; el('bk-file').click(); }
+    };
     el('bk-file').onchange = async () => {
         const f = el('bk-file').files[0];
         if (!f) return;
@@ -7305,6 +8161,43 @@
             bkSay('⚠️ Can\'t open ' + f.name + ': ' + (e instanceof SyntaxError ? 'not a Pushraker backup or notification file' : e.message));
             return;
         }
+        await bkOpen(f, data);
+    };
+    // Standalone, Restore before any printer was added: the home page
+    // asked in the same window, added the printers chosen and opened the
+    // first one's page here; the rest of that one restore runs on in the
+    // console, nothing asked again
+    if (window.PUSHRAKER_PRINTER) {
+        let held = null;
+        try { held = JSON.parse(sessionStorage.getItem('pushraker-restore') || 'null'); } catch (e) { held = null; }
+        if (held && held.data && held.ch && held.printer === window.PUSHRAKER_PRINTER) {
+            try { sessionStorage.removeItem('pushraker-restore'); } catch (e) { /* private */ }
+            // The console at once, as it was on the home page
+            runStart('Restore', 'Restoring…');
+            showConsole(held.pre || []);
+            const go = async () => {
+                if (!state) { setTimeout(go, 300); return; }
+                let rd;
+                try { rd = await bkApi(bkMe(), { how: 'read', backup: held.data }); }
+                catch (e) { bkSay('⚠️ Can\'t restore ' + (held.name || 'the backup') + ': ' + e.message); return; }
+                const here = [];
+                for (const p of bkPrinters()) {
+                    let who = { name: p.name, model: '' };
+                    try { who = await bkApi(p.id, { how: 'who' }); } catch (e) { /* offline: no model */ }
+                    here.push({ id: p.id, name: p.name, model: who.model || '' });
+                }
+                // Each one added there: onto it, under the name it got
+                const made = held.made || {};
+                held.ch.chosen.forEach(c => {
+                    const m = made[c.i];
+                    if (c.value === '+') Object.assign(c, m ? { value: m.id, rename: m.name } : { value: '-' });
+                });
+                await bkRun(rd, here, held.ch, held.pre || []);
+            };
+            setTimeout(go, 300);
+        }
+    }
+    async function bkOpen(f, data) {
         if (data && typeof data === 'object' && 'pushraker_notification' in data) {
             await nxOpen(f, data);
             return;
@@ -7327,240 +8220,152 @@
             try { who = await bkApi(p.id, { how: 'who' }); } catch (e) { /* offline: no model */ }
             here.push({ id: p.id, name: p.name, model: who.model || '' });
         }
-        bkIn = { rd, here };
-        let when = '';
-        try { when = rd.created ? new Date(rd.created).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : ''; } catch (e) { when = ''; }
-        el('bk-in-file').textContent = '📄 ' + f.name;
-        el('bk-in-list').innerHTML = (when || rd.version) ? `<li>${[when, rd.version ? 'Pushraker ' + rd.version.split('+')[0] : ''].filter(Boolean).map(esc).join(', ')}</li>` : '';
-        const lc = x => String(x || '').toLowerCase();
-        // Onto which printer here: the one of the same name; else the only
-        // one of the same model; else, one printer each side, that one
-        const named = new Set(rd.printers.map(p => (here.find(h => lc(h.name) === lc(p.name)) || {}).id).filter(x => x !== undefined));
-        const pick = (p, n) => {
-            const byName = here.find(h => lc(h.name) === lc(p.name));
-            if (byName) return byName.id;
-            const same = here.filter(h => h.model && lc(h.model) === lc(p.model) && !named.has(h.id));
-            if (same.length === 1 && rd.printers.filter(x => lc(x.model) === lc(p.model)).length === 1) return same[0].id;
-            return n === 1 && here.length === 1 ? here[0].id : null;
-        };
-        // A printer here, in full: its model where its name is only the
-        // model's short form ("U1": "Snapmaker U1")
-        const full = x => x.model && lc(x.model) !== lc(x.name) && lc(x.model).endsWith(lc(x.name)) ? x.model : x.name;
         const own = rd.pushraker || {};
-        const hasOwn = ['history', 'logging', 'updates', 'system'].some(k => own[k]);
-        // Standalone's own: only restored onto a standalone
-        const hasAddr = BK_SA && !!own.address, hasTs = BK_SA && !!own.tailscale;
-        const pl = own.plugins || null;
-        let addrHere = '';
-        if (hasAddr) try { addrHere = (await (await fetch('/api/printers', { credentials: 'same-origin' })).json()).address || ''; } catch (e) { addrHere = ''; }
-        const hasDest = !!(rd.destinations && rd.destinations.length);
-        let h = '<div class="rs-list"><label class="rs-every"><input type="checkbox" data-all checked> <span><b>Everything</b></span></label>';
-        if (hasOwn || hasDest || hasAddr || hasTs || pl) h += '<div class="rs-sub">Pushraker</div>';
-        if (hasOwn) h += `<label><input type="checkbox" id="bk-own" checked> <span><b>General</b><small>${BK_OWN}</small></span></label>`;
-        // Its address and port: ticked only when they are this install's
-        // (another computer's would break every link)
-        if (hasAddr) h += `<label><input type="checkbox" id="bk-addr"${own.address.address === addrHere ? ' checked' : ' data-apart'}> <span><b>Address and port</b><small>${esc(own.address.address || 'none')}, port ${esc(String(own.address.port || ''))}</small></span></label>`;
-        if (hasTs) h += `<label><input type="checkbox" id="bk-ts" checked> <span><b>Tailscale</b><small>Site number ${esc(String(own.tailscale.site))}${(own.tailscale.printers || []).length ? '; ' + esc(own.tailscale.printers.join(', ')) : ''}</small></span></label>`
-            + '<label class="rs-in"><input type="checkbox" id="bk-ts-adv"> <span><b>Advertise the routes</b><small>Changes the routes this computer advertises to your tailnet</small></span></label>';
-        if (hasDest) h += `<label><input type="checkbox" id="bk-dest" checked> <span><b>Destinations (${rd.destinations.length})</b><small>Added, or overwritten when one here has the same name (its token or password stays). Others here are left as they are</small></span></label>`;
-        if (pl) {
-            const all = (pl.plugins || []).concat((pl.harnesses || []).filter(x => x.held));
-            const ups = (pl.plugins || []).filter(x => x.uploaded).map(x => x.name).concat((pl.harnesses || []).filter(x => x.custom).map(x => x.name));
-            const third = (pl.plugins || []).filter(x => x.third_party && !x.uploaded);
-            const ours = all.filter(x => !x.uploaded && !x.third_party);
-            h += `<label><input type="checkbox" id="bk-plug" checked> <span><b>Plugins and harnesses</b><small>${ours.length ? 'Installed at the backup\'s versions: ' + esc(ours.map(x => x.name + (x.version ? ' ' + x.version : '')).join(', ')) : 'None of Pushraker\'s in the backup'}</small></span></label>`
-                // Someone else's code, from an address the file names: its
-                // own box, unticked, the address shown
-                + (third.length ? `<label><input type="checkbox" id="bk-plug3"> <span><b>Third-party plugins and harnesses</b><small>${third.map(x => esc(x.name) + ': ' + esc(x.source)).join('<br>')}</small></span></label>`
-                    + '<div class="rs-warn">⚠️ Not Pushraker\'s. Downloaded from the addresses above and run on your printer, at your own risk. Only tick this for a backup you made yourself.</div>' : '')
-                + (ups.length ? `<div class="rs-warn">⚠️ Uploaded by user, not backed up: ${esc(ups.join(', '))}</div>` : '');
-        }
-        h += '</div>';
-        if (rd.printers.length) h += '<div class="rs-sub">Printers</div>';
-        h += rd.printers.map((p, i) => {
-            const t = pick(p, rd.printers.length);
-            return `<div class="bk-mrow"><div><b>${esc(p.name)}</b>${p.model && lc(p.model) !== lc(p.name) ? ' (' + esc(p.model) + ')' : ''}</div>` +
-                `<select class="nt-input" data-mi="${i}" aria-label="Restore onto"><option value="-">Don't restore</option>` +
-                here.map(x => `<option value="${esc(x.id)}"${x.id === t ? ' selected' : ''}>Onto ${esc(full(x))}</option>`).join('') +
-                // Standalone: the printer added again, at its address
-                // (a Bambu Lab one: its access code asked for, below; a
-                // backup never holds it)
-                (BK_SA && p.address && (p.connector !== 'bambu' || p.serial) ? '<option value="+">Create new printer</option>' : '') +
-                `</select>` +
-                (p.connector === 'bambu' ? `<div class="bk-code" data-mc="${i}" hidden><label>Access code <input class="nt-input" type="password" autocomplete="off" spellcheck="false" data-code="${i}" aria-label="${esc(p.name)}: access code"></label><small>On the printer's screen, under its network settings. It isn't in a backup.</small></div>` : '') +
-                `<p class="bk-red" data-mw="${i}"></p>` +
-                `<div class="rs-list bk-parts">${p.parts.map(k => `<label><input type="checkbox" data-mp="${i}" data-part="${esc(k)}" checked> <span><b>${esc(bkPart(k))}</b></span></label>`).join('')}</div></div>`;
-        }).join('');
-        el('bk-map').innerHTML = h;
-        el('bk-in-red').textContent = '⚠️ Restoring this backup will replace existing settings. Tokens, passwords and webhook URLs stay as they are.';
-        clearTimeout(bkTimer);
-        bkTimer = null;
-        bkLeft = countdown();
-        bkMapShow();
-        el('bk-modal').classList.add('open');
-        el('bk-no').focus();
-    };
-    // Restore works after the countdown, with something chosen; a printer
-    // not restored has its parts greyed out; another model gets a warning
-    let bkLeft = 0, bkTimer = null, bkBusy = false;
-    function bkMapShow() {
-        if (!bkIn || bkBusy) return;
-        const { rd, here } = bkIn;
-        const on = id => !!(el(id) && el(id).checked);
-        let any = ['bk-dest', 'bk-own', 'bk-addr', 'bk-ts', 'bk-plug', 'bk-plug3'].some(on), noCode = false;
-        // (advertising goes with Tailscale)
-        if (el('bk-ts-adv')) { el('bk-ts-adv').disabled = !on('bk-ts'); el('bk-ts-adv').closest('label').classList.toggle('rs-off', !on('bk-ts')); if (!on('bk-ts')) el('bk-ts-adv').checked = false; }
-        document.querySelectorAll('#bk-map [data-mi]').forEach(sel => {
-            const i = +sel.dataset.mi, p = rd.printers[i], make = sel.value === '+';
-            const t = make ? { id: '+', name: p.name, model: p.model } : here.find(x => x.id === sel.value);
-            const warn = document.querySelector(`#bk-map [data-mw="${i}"]`);
-            // A Bambu Lab printer to add: its access code, before Restore works
-            const code = document.querySelector(`#bk-map [data-mc="${i}"]`);
-            if (code) {
-                code.hidden = !make;
-                if (make && !/^\S{4,16}$/.test(code.querySelector('input').value.trim())) noCode = true;
-            }
-            document.querySelectorAll(`#bk-map [data-mp="${i}"]`).forEach(b => {
-                b.disabled = !t;
-                b.closest('label').classList.toggle('rs-off', !t);
-            });
-            if (t && document.querySelector(`#bk-map [data-mp="${i}"]:checked`)) any = true;
-            const differs = x => p.model && x.model && p.model.toLowerCase() !== x.model.toLowerCase();
-            // Onto another model; or not restored, and no printer here is
-            // that model
-            warn.textContent = (t ? differs(t) : here.length > 0 && here.every(differs))
-                ? `⚠️ Different printer model (${p.model})` : '';
-        });
-        const boxes = [...document.querySelectorAll('#bk-map input[type=checkbox]:not([data-all]):not(:disabled):not(#bk-ts-adv):not(#bk-plug3):not([data-apart])')];
-        const all = document.querySelector('#bk-map [data-all]');
-        if (all) all.checked = boxes.length > 0 && boxes.every(b => b.checked);
-        if (bkLeft > 0 && bkTimer === null) bkTimer = setTimeout(() => { bkTimer = null; bkLeft--; bkMapShow(); }, 1000);
-        el('bk-yes').disabled = bkBusy || bkLeft > 0 || !any || noCode;
-        el('bk-yes').textContent = bkLeft > 0 ? `Restore (${bkLeft})` : 'Restore';
-        document.querySelectorAll('#bk-map [data-code]').forEach(inp => {
-            const shown = !inp.closest('.bk-code').hidden;
-            inp.classList.toggle('nt-live-bad', shown && !/^\S{4,16}$/.test(inp.value.trim()));
-        });
+        let addrHere = '', canAdv = false;
+        if (BK_SA && own.address) try { addrHere = (await (await fetch('/api/printers', { credentials: 'same-origin' })).json()).address || ''; } catch (e) { addrHere = ''; }
+        // Advertising the routes: only where Pushraker reaches this
+        // computer's Tailscale (as Pushraker › Tailscale works it out)
+        if (BK_SA && own.tailscale) try { const t = await (await fetch('/api/tailscale', { credentials: 'same-origin' })).json(); canAdv = !!(t.socket && !t.error); } catch (e) { canAdv = false; }
+        // The window (one copy: standalone's Restore before any printer
+        // is added opens it too), then one run in the console
+        const ch = await Restore.open(rd, f.name, { sa: BK_SA, here, addrHere, canAdv, countdown: countdown(), part: bkPart, own: BK_OWN });
+        if (ch) await bkRun(rd, here, ch);
     }
-    el('bk-map').addEventListener('input', e => { if (e.target.dataset && 'code' in e.target.dataset) bkMapShow(); });
-    el('bk-map').addEventListener('change', e => {
-        if (e.target.type === 'checkbox' && 'all' in e.target.dataset)
-            document.querySelectorAll('#bk-map input[type=checkbox]:not([data-all]):not(:disabled):not(#bk-ts-adv):not(#bk-plug3):not([data-apart])').forEach(b => { b.checked = e.target.checked; });
-        bkMapShow();
-    });
-    el('bk-no').onclick = () => { if (bkBusy) return; clearTimeout(bkTimer); el('bk-modal').classList.remove('open'); bkIn = null; };
-    el('bk-yes').onclick = async () => {
-        if (el('bk-yes').disabled || !bkIn || bkBusy) return;
-        const { rd, here } = bkIn;
-        // One run, with what was chosen when Restore was pressed (the
-        // dialog stays up, and can't change it or start a second one)
+    // Restore: one run, in the console, with what was chosen. pre: lines
+    // said before this page (standalone: the printers added from its
+    // home page, each chosen entry then holding its id and name)
+    let bkBusy = false;
+    async function bkRun(rd, here, ch, pre) {
+        // (a restore reloads the page: what's unsaved would go with it, unasked)
+        if (dirtyPrinters().length) { bkSay('⚠️ Save or discard your changes first'); return; }
+        if (bkBusy) return;
         bkBusy = true;
-        el('bk-yes').disabled = true;
-        el('bk-yes').textContent = 'Restoring…';
-        const lines = [];
-        const on = id => !!(el(id) && el(id).checked);
-        const chosen = [...document.querySelectorAll('#bk-map [data-mi]')].map(sel => {
-            const codeIn = document.querySelector(`#bk-map [data-code="${sel.dataset.mi}"]`);
-            return { p: rd.printers[+sel.dataset.mi], value: sel.value, code: codeIn ? codeIn.value.trim() : '',
-                parts: [...document.querySelectorAll(`#bk-map [data-mp="${sel.dataset.mi}"]:checked`)].map(b => b.dataset.part) };
-        });
-        document.querySelectorAll('#bk-map input, #bk-map select').forEach(x => { x.disabled = true; });
+        const lines = (pre || []).slice();
+        if (!el('pr-run').classList.contains('open')) runStart('Restore', 'Restoring…');
+        showConsole(lines);
+        const say = (...l) => { lines.push(...l); showConsole(lines); };
+        const want = ch.want;
+        const chosen = ch.chosen.map(c => Object.assign({}, c, { p: rd.printers[c.i] })).filter(c => c.p);
+        // The printers this restore adds (here, or on the home page before)
+        const fresh = new Set(chosen.filter(c => c.rename).map(c => c.value));
         // First the destinations: each of the backup's, as it is here
         // then (ids), for the notifications and channels to follow.
         // Not restored: matched to the ones here by kind and name
         let ids = null;
-        const want = { own: on('bk-own'), addr: on('bk-addr'), ts: on('bk-ts'), adv: on('bk-ts-adv'), plug: on('bk-plug'), plug3: on('bk-plug3'), dest: on('bk-dest') };
         if (want.dest) {
+            say('Destinations…');
             try {
                 const r = await bkApi(bkMe(), { how: 'apply', destinations: rd.destinations });
                 ids = r.ids || null;
-                lines.push('✓ Destinations: restored', ...(r.notes || []));
-            } catch (e) { lines.push('⚠️ Destinations: ' + e.message); }
+                say('✓ Destinations: restored', ...(r.notes || []));
+            } catch (e) { say('⚠️ Destinations: ' + e.message); }
         }
         if (!ids && rd.destinations) {
             try { ids = (await bkApi(bkMe(), { how: 'map', known: rd.destinations })).ids; } catch (e) { ids = null; }
         }
         const go = {};
+        // Create new printer: every one added first, through onboarding
+        // (all their questions, then one job), at the backup's address,
+        // under its name (a number after it when that name is taken)
+        const made = {};
+        const news = chosen.filter(c => c.value === '+');
+        if (news.length) {
+            const taken = new Set(here.map(x => x.name.toLowerCase()));
+            const bodies = news.map(c => {
+                const p = c.p;
+                let name = p.name;
+                for (let n = 2; taken.has(name.toLowerCase()); n++) name = `${p.name} ${n}`;
+                taken.add(name.toLowerCase());
+                c.name = name;
+                return p.connector === 'bambu'
+                    ? { kind: 'bambu', name, model: p.model || '', address: p.address, serial: p.serial, access_code: c.code, harness: p.harness || '' }
+                    : { name, model: p.model || '', address: p.address, harness: p.harness || '' };
+            });
+            let got = [];
+            try { got = await Onboard.add(bodies, pfAsk, l => showConsole(lines.concat(l))); }
+            catch (e) { say(`⚠️ Not added: ${e.message}`); }
+            for (const r of got) {
+                made[r.name] = r;
+                if (!r.ok) { say(`⚠️ ${r.name}: not added: ${r.error}`); continue; }
+                (r.errors || []).forEach(x => say(`⚠️ ${r.name}: ${x}`));
+                if (r.macros && r.macros.startsWith('failed')) say(`⚠️ ${r.name}: macros not added: ${r.macros.slice(8)}`);
+                say(`✓ ${r.name}: added`);
+                go.reload = true;
+            }
+        }
         for (const c of chosen) {
             let p = c.p;
             const parts = c.parts;
             let t = here.find(x => x.id === c.value);
-            if (c.value === '+') {
-                // Create new printer: added at the backup's address, under
-                // its name (a number after it when that name is taken)
-                const taken = new Set(here.map(x => x.name.toLowerCase()));
-                let name = p.name;
-                for (let n = 2; taken.has(name.toLowerCase()); n++) name = `${p.name} ${n}`;
-                try {
-                    const made = await bkAddPrinter(p.connector === 'bambu'
-                        ? { kind: 'bambu', name, address: p.address, serial: p.serial, access_code: c.code, harness: p.harness || '' }
-                        : { name, address: p.address, harness: p.harness || '' });
-                    // Its settings under the name it was added by (the
-                    // backup's own name may be another printer's here)
-                    if (p.settings && p.settings.name !== undefined) p = Object.assign({}, p, { settings: Object.assign({}, p.settings, { name }) });
-                    t = { id: made.id, name: made.name || name, model: p.model };
-                    here.push(t);
-                    lines.push(`✓ ${t.name}: added at ${p.address}`);
-                    go.reload = true;
-                } catch (e) { lines.push(`⚠️ ${name}: not added: ${e.message}`); continue; }
+            if (c.rename && t) {
+                // Added from standalone's home page, under this name
+                if (p.settings && p.settings.name !== undefined) p = Object.assign({}, p, { settings: Object.assign({}, p.settings, { name: c.rename }) });
+            } else if (c.value === '+') {
+                const r = made[c.name];
+                if (!r || !r.ok) continue;
+                // Its settings under the name it was added by (the
+                // backup's own name may be another printer's here)
+                if (p.settings && p.settings.name !== undefined) p = Object.assign({}, p, { settings: Object.assign({}, p.settings, { name: c.name }) });
+                t = { id: r.id, name: c.name, model: p.model };
+                here.push(t);
+                fresh.add(r.id);
             }
             if (!t || !parts.length) continue;
+            say(`${t.name}: restoring…`);
             try {
                 const r = await bkApi(t.id, { how: 'apply', printer: p, parts, ids, known: (rd.destinations || []).map(d => ({ id: d.id, name: d.name, type: d.type })) });
-                lines.push(`✓ ${t.name}: ${parts.map(bkPart).join(', ')} restored from ${p.name}`, ...(r.notes || []));
-            } catch (e) { lines.push(`⚠️ ${t.name}: ${e.message}`); }
+                say(`✓ ${t.name}: ${parts.map(bkPart).join(', ')} restored from ${p.name}`, ...(r.notes || []));
+            } catch (e) { say(`⚠️ ${t.name}: ${e.message}`); }
         }
         const own = rd.pushraker || {};
-        if (want.own) lines.push(...await bkOwnRestore(own, ids));
-        if ((want.plug || want.plug3) && own.plugins) lines.push(...await bkPlugRestore(own.plugins, here, want.plug, want.plug3));
-        if (want.ts && own.tailscale) lines.push(...await bkTsRestore(own.tailscale, here, want.adv));
+        if (want.own) say(...await bkOwnRestore(own, ids));
+        if ((want.plug || want.plug3) && own.plugins) say(...await bkPlugRestore(own.plugins, here, want.plug, want.plug3, fresh));
+        if (want.ts && own.tailscale) say(...await bkTsRestore(own.tailscale, here, want.adv));
         if (want.addr && own.address) {
-            try { await rsCall('/api/address', 'POST', { address: own.address.address || '' }); lines.push('✓ Address: restored'); }
-            catch (e) { lines.push('⚠️ Address: ' + e.message); }
+            try { await rsCall('/api/address', 'POST', { address: own.address.address || '' }); say('✓ Address: restored'); }
+            catch (e) { say('⚠️ Address: ' + e.message); }
             // Last: Pushraker moves to the backup's port (this page stops
             // answering); in Docker the port is the docker command's
             let info = {};
             try { info = await (await fetch('/api/printers', { credentials: 'same-origin' })).json(); } catch (e) { info = {}; }
             const port = Number(own.address.port) || 0;
             if (port && info.port && port !== info.port) {
-                if (info.docker) lines.push(`⚠️ Port ${port}: not restored. In Docker the port is set by the docker run command.`);
+                if (info.docker) say(`⚠️ Port ${port}: not restored. In Docker the port is set by the docker run command.`);
+                else if (info.port_fixed) say(`⚠️ Port ${port}: not restored. The port is set by --port in the command that starts Pushraker.`);
                 else try {
                     await rsCall('/api/port', 'POST', { port });
                     go.url = `${location.protocol}//${location.hostname}:${port}${location.pathname}`;
                     go.port = port;
-                } catch (e) { lines.push('⚠️ Port: not changed: ' + e.message); }
+                } catch (e) { say('⚠️ Port: not changed: ' + e.message); }
             }
         }
-        clearTimeout(bkTimer);
-        el('bk-modal').classList.remove('open');
-        bkIn = null;
         bkBusy = false;
-        bkDone('Restore', lines, go.url ? go : null);
-    };
-    // Standalone: a printer added, as Add a printer does; its job followed
-    async function bkAddPrinter(body) {
-        const d = await rsCall('/api/printers', 'POST', body);
-        for (let n = 0; ; n++) {
-            if (n > 250) throw new Error('adding it took too long');   // about 3 minutes
-            await new Promise(res => setTimeout(res, 700));
-            const j = await (await fetch(`/api/jobs/${d.job}`, { credentials: 'same-origin' })).json();
-            if (j.done) {
-                if (j.error) throw new Error(j.error);
-                return j.result || {};
-            }
+        // Done: the page again, with what was restored (or Pushraker at
+        // its new port)
+        const bad = lines.some(l => l.startsWith('⚠️') || l.startsWith('!! '));
+        if (go.url) {
+            runEnd(`Restored. Pushraker has moved to port ${esc(String(go.port))}: <a href="${esc(go.url)}">${esc(go.url)}</a>`, !bad);
+            afterClose.push(() => { location.href = go.url; });
+        } else {
+            runEnd(bad ? 'Restored, with warnings below.' : 'Restored.', !bad);
+            afterClose.push(() => { closing = true; location.reload(); });
         }
     }
+    // Standalone: a printer added, as Add a printer does; its job followed
     // Plugins and harnesses from a backup: Pushraker's own from the
     // catalogue, at the backup's version; someone else's from its address;
     // an uploaded one named as missing. Then each plugin's printers
-    async function bkPlugRestore(pl, here, ours, third) {
+    // fresh: the printers this restore added (their onboarding answers
+    // stand: a plugin said yes to stays on them)
+    async function bkPlugRestore(pl, here, ours, third, fresh) {
         const lines = [];
         let now;
         try { now = await bkPlugList(); } catch (e) { return ['⚠️ Plugins and harnesses: ' + e.message]; }
         const said = r => (r && r.error) || '';
         for (const x of pl.plugins || []) {
             const cur = now.list.find(y => y.id === x.id);
-            if (x.uploaded) { if (ours) lines.push(`⚠️ ${x.name}: uploaded by user, not backed up`); continue; }
+            // (uploaded ones: the window said so)
+            if (x.uploaded) continue;
             if (x.third_party ? !third : !ours) continue;
             let err = '', held = false;
             // Here already, at this version: said so (nothing is installed)
@@ -7569,15 +8374,23 @@
                 if (!(cur && cur.installed)) err = said(await bkPlugPost({ action: 'repo', url: x.source }));
             } else {
                 if (!(cur && cur.installed)) err = said(await bkPlugPost({ action: 'install', id: x.id }));
-                // The backup's version, when it isn't the one now here
-                if (!err && x.version) {
+                // The backup's version, only when the backup has it held
+                // there (otherwise the newest stays)
+                if (!err && x.version && x.held) {
                     let at = '';
                     try { at = ((await bkPlugList()).list.find(y => y.id === x.id) || {}).version || ''; } catch (e) { at = ''; }
                     if (at && at !== x.version) { err = said(await bkPlugPost({ action: 'version', id: x.id, version: x.version })); held = !err; }
                 }
             }
             if (err) { lines.push(`⚠️ ${x.name}: ${err}`); continue; }
+            // Built for each kind of computer (FFmpeg): another kind's in the backup
+            if (!was && x.build && cur && cur.build && x.build !== cur.build) lines.push(`${x.name}: backup is from ${x.build}. This is ${cur.build}. Installing ${cur.build}.`);
             if (x.auto !== null && x.auto !== undefined) await bkPlugPost({ action: 'auto', id: x.id, on: !!x.auto });
+            // (a setting this version doesn't have: said, the rest goes on)
+            for (const [key, value] of Object.entries(x.options || {})) {
+                const bad = said(await bkPlugPost({ action: 'option', id: x.id, key, value }));
+                if (bad) lines.push(`⚠️ ${x.name}: setting ${key} not restored (${bad})`);
+            }
             // Standalone: on the printers it was on, by name
             if (BK_SA && Array.isArray(x.on) && x.kind === 'plugin') {
                 // (only printers whose hardware is seen can have it on)
@@ -7585,21 +8398,20 @@
                 try { fits = (((await bkPlugList()).list.find(y => y.id === x.id) || {}).printers || []).filter(e => e.fits).map(e => e.id); } catch (e) { fits = []; }
                 const onIds = here.filter(h => fits.includes(h.id) && x.on.some(n => n.toLowerCase() === h.name.toLowerCase())).map(h => h.id);
                 const knew = n => (x.known || x.on).some(k => k.toLowerCase() === n.toLowerCase());
-                const offIds = here.filter(h => !onIds.includes(h.id) && knew(h.name)).map(h => h.id);
+                const offIds = here.filter(h => !onIds.includes(h.id) && knew(h.name) && !(fresh || new Set()).has(h.id)).map(h => h.id);
                 const r = await bkPlugPost({ action: 'printers', id: x.id, install: onIds, uninstall: offIds });
                 if (said(r)) lines.push(`⚠️ ${x.name}: ${said(r)}`);
             }
-            lines.push(`✓ ${x.name}${x.version ? ' ' + x.version : ''}: ${was && !held ? 'already installed' : 'installed'}` + (held ? ' (the backup\'s version, not the newest: it stays on it, with no update notices, until you choose another under its Settings)' : ''));
-            // Its place on each printer's screen isn't in a backup
-            if (x.id === 'helixscreen' && !was) lines.push('HelixScreen: the plugin is back. Put it on each printer\'s screen again from its Settings (Plugins and harnesses).');
+            lines.push(`✓ ${x.name}${held ? ' ' + x.version + ' (held)' : ''} ${was && !held ? 'already installed' : 'installed'}`);
         }
         for (const x of ours ? pl.harnesses || [] : []) {
-            if (x.custom) { lines.push(`⚠️ ${x.name}: uploaded by user, not backed up`); continue; }
+            if (x.custom) continue;
             const cur = now.harnesses.find(y => y.id === x.id);
-            // A harness comes with its printer: only its version is restored
-            if (cur && x.version && cur.version !== x.version && !cur.custom) {
+            // A harness comes with its printer: only its version is restored,
+            // and only when the backup has it held there
+            if (cur && x.held && x.version && cur.version !== x.version && !cur.custom) {
                 const r = await bkPlugPost({ action: 'version', id: x.id, version: x.version });
-                lines.push(said(r) ? `⚠️ ${x.name}: ${said(r)}` : `✓ ${x.name} ${x.version}: installed (the backup's version, not the newest: it stays on it until you choose another)`);
+                lines.push(said(r) ? `⚠️ ${x.name}: ${said(r)}` : `✓ ${x.name} ${x.version} installed`);
             }
         }
         if (!lines.length) lines.push('✓ Plugins and harnesses: as in the backup already');
@@ -7618,7 +8430,7 @@
         if (advertise) {
             try { await rsCall('/api/tailscale', 'POST', { action: 'advertise' }); lines.push('✓ Tailscale: routes advertised'); }
             catch (e) { lines.push('⚠️ Tailscale: routes not advertised: ' + e.message); }
-        } else lines.push('Tailscale: routes not advertised (Pushraker › Tailscale does it)');
+        }
         return lines;
     }
     // Pushraker's own settings from a backup, each saved where the page
@@ -7837,7 +8649,9 @@
         nxIn = null;
         // Another printer: open its page, then import there
         if (t.pid !== bkMe()) await switchPrinter(t.pid);
-        const keep = saved, was = savedState;
+        // (that printer's page didn't open: never onto the one still open)
+        if (t.pid !== bkMe()) return;
+        const keep = saved, was = savedState, wasUni = savedUni, wasTpl = savedTpl, wasCustoms = savedCustoms;
         let p;
         try {
             p = await api('/server/pushraker/backup', 'POST', { how: 'notification_import', file: data });
@@ -7880,7 +8694,9 @@
             if (typed.email_password) el('nt-email-password').value = typed.email_password;
             if (typed.webhook_url) el('nt-wh-url').value = typed.webhook_url;
         }
-        saved = keep; savedState = was;
+        // (what was saved is still what was saved: unsaved changes here,
+        // Pushraker's own notifications' too, stay unsaved)
+        saved = keep; savedState = was; savedUni = wasUni; savedTpl = wasTpl; savedCustoms = wasCustoms;
         markDirty();
         bkSay('✓ Imported on this page: check the notification, then Save & Apply');
     };
@@ -7955,7 +8771,7 @@
     // printer's. Filter: All, System notifications, then the printers by
     // name ('' all, 'sys', or a printer's id; on a printer: 'own')
     let hiFilter = '';
-    const HI_SYS = ['pushraker_error', 'pushraker_update', 'pushraker_login'];
+    const HI_SYS = ['pushraker_error', 'pushraker_update', 'pushraker_login', 'pushraker_hardware', 'pushraker_diagnostics'];
     const hiIsSys = n => HI_SYS.includes(n.rid);
     const hiSA = () => !!window.PUSHRAKER_PRINTER;
     // Whose an entry is: 'sys', or its printer's id ('own' on a printer)
@@ -8155,7 +8971,10 @@
     // Clear history: a box to choose whose (All, System notifications, each
     // printer). At once, after the countdown: there's no undoing it
     async function hiClear() {
-        if (!hiData) await hiLoad();
+        // (the counts as they are now, not as the page had them when it
+        // loaded: with notifications arrived since, a printer read "0",
+        // couldn't be ticked, and nothing was cleared)
+        try { await hiLoad(); } catch (e) { if (!hiData) throw e; }
         const owners = hiOwners();
         const box = document.createElement('div');
         box.className = 'hi-clr';
@@ -8224,6 +9043,9 @@
         el('pr-close').disabled = !d;
         el('pr-unsaved').style.display = d ? '' : 'none';
         el('pr-unsaved').textContent = 'Unsaved changes';
+        // (the last save's "Saved and applied" goes once there's more to save)
+        if (d && /^(Saved|Changes discarded)/.test(el('pr-status').textContent)) el('pr-status').textContent = '';
+        for (const id of ['bk-status', 'rs-status']) if (!d && el(id) && /Save or discard/.test(el(id).textContent)) el(id).textContent = '';
         markChanged(); renderTopicWarning();
     };
     document.addEventListener('input', markDirty);
@@ -8270,6 +9092,7 @@
         render(savedState || state);
         if (pfView && pfView.needed) el('pf-name').value = el('nt-name').value;
         drawHooks(); if (pxLoaded) pxRender(pxLast);
+        el('nt-hook-msg').textContent = '';     // (what was said about a name typed before)
         markDirty();
         el('pr-status').textContent = 'Changes discarded';
     };

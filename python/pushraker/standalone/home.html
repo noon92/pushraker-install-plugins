@@ -7,6 +7,8 @@
 <style>
     .hm-pending { border-style: dashed !important; }
     .px-row > div:first-child { flex: 1; min-width: 0; }
+    /* Under the harness list: the printers supported out of the box */
+    details.px-more { margin-top: 10px; } details.px-more > summary { cursor: pointer; color: var(--accent); font-size: 13px; padding: 6px 0; }
     .px-row > .hm-row { flex-wrap: nowrap; }
     .hm-ipline { display: flex; gap: 8px; }
     .hm-ipline .nt-input { flex: 1 1 auto; min-width: 0; }
@@ -179,6 +181,15 @@
         </div>
 
         </div>
+        <!-- With no printer yet: a backup's printers added, then the rest
+             restored on the first one's page (Backup & Reset is a printer
+             page's once there is one) -->
+        <div class="hm-sec" id="hm-rs" hidden>
+            <div class="nt-section">Backup<a class="nt-guide" href="https://github.com/noon92/pushraker/blob/main/docs/guide.md#backup" target="_blank" rel="noopener">Guide</a></div>
+            <button type="button" class="btn btn-secondary" id="hm-rs-go">Restore…</button>
+            <input type="file" id="hm-rs-file" accept=".json,application/json" style="display:none">
+            <span class="bk-status" id="hm-rs-status"></span>
+        </div>
     </div>
 
     <div class="tb-panel" data-panel="hm-info" style="display:none">
@@ -192,6 +203,11 @@
         <p class="ab-p">Free software under the <a href="https://github.com/noon92/pushraker/blob/main/LICENSE" target="_blank" rel="noopener">GNU General Public License</a>, version 3 or later.</p>
         <div class="nt-section" style="margin-top:24px">No warranty</div>
         <p class="ab-p">Pushraker is free software, provided as is. Pushraker comes with no warranty of any kind. Use it at your own risk. Its authors aren't responsible for damage to your printer or anything else, including failed prints or notifications that don't arrive. <b>Don't rely on it for safety.</b></p>
+        <!-- Before the first printer (21 Dec): on with no printer yet, it
+             records the printer from the moment it's added -->
+        <div class="nt-section" style="margin-top:24px">Logging</div>
+        <label class="ab-chk"><input type="checkbox" id="hm-debug"> Debug logging <button type="button" class="nt-i pr-info" data-info="Records everything your printer reports. Maximum size goes from 10 MB to the one set here. Turn off when you're done." data-guide="adding-support" aria-label="About">?</button></label>
+        <div class="ab-mb"><label for="hm-debug-mb">Maximum log size:</label> <input class="nt-input" id="hm-debug-mb" type="number" min="10" max="5000" step="1" inputmode="numeric"><span>MB</span><span class="nt-dim" id="hm-debug-free"></span></div>
     </div>
     <div class="tb-panel" data-panel="hm-tailscale" style="display:none">
         <div class="nt-section">Tailscale <button type="button" class="nt-i pr-info" data-info="Open each printer's web page and camera from anywhere on your tailnet, through this computer: no Tailscale on the printer, no router settings. Each printer gets a Tailscale name, like 192-168-0-215-via-7." aria-label="About">?</button></div>
@@ -223,6 +239,7 @@
         </div>
         <div class="nt-section px-sub">Harnesses</div>
         <div id="hm-hx-list"></div>
+        <details class="px-more" id="hm-hx-more"><summary></summary><div id="hm-hx-other"></div></details>
     </div>
 <!--/panels-->
 
@@ -406,8 +423,6 @@ function unhookSteps(p) {
         }
     });
 }
-const MACROS_GUIDE = 'https://github.com/noon92/pushraker/blob/main/docs/guide.md#print-end-macros';
-const PLUGINS_GUIDE = 'https://github.com/noon92/pushraker/blob/main/docs/plugins.md';
 const TAB_KEY = 'pushraker-home-tab';
 let state = {printers: [], harnesses: [], port: 0, password: false, docker: false};
 let plugins = [];
@@ -424,8 +439,8 @@ function agreeGate(get, post) {
         const box = document.createElement('div');
         box.setAttribute('role', 'dialog');
         box.setAttribute('aria-modal', 'true');
-        box.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.75);display:flex;align-items:center;justify-content:center;z-index:1000;padding:20px';
-        box.innerHTML = '<div style="background:#2d2d2d;color:#e0e0e0;border-radius:8px;padding:22px;max-width:460px;width:100%;font:14px/1.5 -apple-system,BlinkMacSystemFont,\'Segoe UI\',Roboto,sans-serif">'
+        box.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.75);display:flex;align-items:center;justify-content:center;z-index:1000;padding:20px;overflow-y:auto';
+        box.innerHTML = '<div style="background:#2d2d2d;color:#e0e0e0;border-radius:8px;padding:22px;max-width:460px;width:100%;max-height:calc(100vh - 40px);max-height:calc(100dvh - 40px);overflow-y:auto;overscroll-behavior:contain;font:14px/1.5 -apple-system,BlinkMacSystemFont,\'Segoe UI\',Roboto,sans-serif">'
             + '<h3 style="margin:0 0 12px;font-size:16px;color:#fff">Before you start</h3>'
             + '<p style="margin:0 0 1.5em">Pushraker is free software, provided as is. Pushraker comes with no warranty of any kind. Use it at your own risk. Its authors aren\'t responsible for damage to your printer or anything else, including failed prints or notifications that don\'t arrive.</p>'
             + '<p style="margin:0 0 10px"><b>Don\'t rely on it for safety.</b></p>'
@@ -795,6 +810,94 @@ function confirmBox(title, text, yesText, extra, green, leftLink, noLabel) {
     });
 }
 
+// ---- Restore, before any printer is added --------------------------------
+// The printer page's Restore window (one copy), every printer at Create
+// new printer; those chosen are added here, then the first one's page
+// runs the rest of the restore in its console
+function rsShow() {
+    if (el('hm-rs')) el('hm-rs').hidden = !!(state && state.printers.length);
+}
+if (el('hm-rs-go')) {
+    el('hm-rs-go').onclick = () => { el('hm-rs-file').value = ''; el('hm-rs-file').click(); };
+    el('hm-rs-file').onchange = async () => {
+        const f = el('hm-rs-file').files[0];
+        const say = t => { el('hm-rs-status').textContent = t; };
+        if (!f) return;
+        let data, rd;
+        try {
+            if (f.size > 2000000) throw new Error('too big for a backup');
+            data = JSON.parse(await f.text());
+            const r = await fetch('/api/backup/read', {method: 'POST', credentials: 'same-origin',
+                headers: {'Content-Type': 'application/json'}, body: JSON.stringify({backup: data})});
+            rd = await r.json();
+            if (!r.ok) throw new Error((rd.error && rd.error.message) || 'not a Pushraker backup');
+        } catch (e) {
+            say(`⚠️ Can't open ${f.name}: ${e instanceof SyntaxError ? 'not a Pushraker backup' : e.message}`);
+            return;
+        }
+        const can = (rd.printers || []).filter(p => p.address && (p.connector !== 'bambu' || p.serial));
+        if (!can.length) {
+            say(`⚠️ ${f.name} has no printer to add: add a printer first, then restore on its page (Backup & Reset).`);
+            return;
+        }
+        // The printer page's window (one copy): every printer at Create
+        // new printer. Those chosen are added here, in the console; the
+        // first one's page then runs the rest of this restore in its
+        // console, nothing asked again
+        let canAdv = false;
+        if (rd.pushraker && rd.pushraker.tailscale) try { const t = await api('/api/tailscale'); canAdv = !!(t.socket && !t.error); } catch (e) { canAdv = false; }
+        const ch = await Restore.open(rd, f.name, {sa: true, here: [], addrHere: state.address || '',
+            canAdv, countdown: window.PUSHRAKER_COUNTDOWN ?? 4});
+        if (!ch) return;
+        const lines = [], todo = [], at = {};
+        for (const c of ch.chosen) {
+            const p = rd.printers[c.i];
+            if (!p || c.value !== '+') continue;
+            at[p.name.toLowerCase()] = c.i;
+            todo.push(p.connector === 'bambu'
+                ? {kind: 'bambu', name: p.name, model: p.model || '', address: p.address, serial: p.serial, access_code: c.code, harness: p.harness || ''}
+                : {name: p.name, model: p.model || '', address: p.address, harness: p.harness || ''});
+        }
+        if (!todo.length) { say('No printer chosen to add: nothing restored.'); return; }
+        const run = el('run'), con = el('con');
+        el('run-title').textContent = 'Restore';
+        el('rep').textContent = '';
+        el('run-close').disabled = true;
+        run.classList.add('open');
+        const show = l => { con.textContent = l.join('\n'); con.scrollTop = con.scrollHeight; };
+        el('hm-rs-go').disabled = true;
+        // Onboarding, as Add printer's: each one's questions, then all
+        // added in one job
+        let results = [], job = [];
+        try { results = await Onboard.add(todo, ask, l => { job = l; show(lines.concat(l)); }); }
+        catch (e) { lines.push(`⚠️ Not added: ${e.message}`); }
+        // The add job's lines stay: the printer page's console goes on
+        // from them
+        lines.push(...job);
+        const made = {};
+        let first = null;
+        for (const r of results) {
+            if (!r.ok) { lines.push(`⚠️ ${r.name}: not added: ${r.error}`); continue; }
+            (r.errors || []).forEach(t => lines.push(`⚠️ ${r.name}: ${t}`));
+            if (r.macros && r.macros.startsWith('failed')) lines.push(`⚠️ ${r.name}: macros not added: ${r.macros.slice(8)} (try again on its General tab)`);
+            lines.push(`✓ ${r.name}: added`);
+            const i = at[String(r.name).toLowerCase()];
+            if (i !== undefined) made[i] = {id: r.id, name: r.name};
+            first = first || r.id;
+        }
+        show(lines);
+        el('hm-rs-go').disabled = false;
+        if (!first) {
+            el('run-close').disabled = false;
+            el('run-close').onclick = () => run.classList.remove('open');
+            return;
+        }
+        show(lines);
+        try { sessionStorage.setItem('pushraker-restore', JSON.stringify({name: f.name, data, ch, made, pre: lines, printer: first})); } catch (e) { /* too big: restore it there by hand */ }
+        location.href = `/p/${encodeURIComponent(first)}/#backup`;
+    };
+}
+
 // ---- printers -----------------------------------------------------------
 async function load() {
     state = await api('/api/printers');
@@ -803,15 +906,19 @@ async function load() {
     if (!EMBED) { el('ver').textContent = 'standalone ' + state.version; nav(); }
     resetSettings();
     render();
+    rsShow();
 }
 function resetSettings() {
     el('hm-own-addr').value = state.address || '';
     addrCheck();
     el('hm-port').value = state.port;
-    el('hm-port').disabled = state.docker;
+    el('hm-port').disabled = state.docker || !!state.port_fixed;
     el('hm-porttip').dataset.info = state.docker
         ? 'The port these pages and the incoming webhooks are on. In Docker, set by the docker run command.'
+        : state.port_fixed
+        ? 'The port these pages and the incoming webhooks are on. Set by --port in the command that starts Pushraker: to change it here, start Pushraker without --port.'
         : 'The port these pages and the incoming webhooks are on.';
+    el('hm-port').title = state.docker ? 'Set by the docker run command' : state.port_fixed ? 'Set by --port in the command that starts Pushraker' : '';
     el('hm-pwuse').checked = state.password;
     el('hm-pw').value = '';
     pwField();
@@ -863,7 +970,8 @@ function render() {
         if (EMBED) row.querySelector('[data-pid]').onclick = e => { e.preventDefault(); P.switchPrinter(p.id, 'general'); };
         row.querySelector('[data-rm]').onclick = async () => {
             if (gone) { removing.delete(p.id); render(); dirty(); return; }
-            if (await askRemove(p)) { removing.add(p.id); render(); dirty(); }
+            // (confirmed at Save & Apply, with any others)
+            removing.add(p.id); render(); dirty();
         };
         list.append(row);
     }
@@ -878,37 +986,66 @@ function render() {
         list.append(row);
     });
 }
-// Remove: a backup first if wanted; its harness goes with the last printer
-// that uses it
-function askRemove(p) {
-    const extra = document.createElement('div');
-    extra.style.margin = '-8px 0 18px';
-    const b = document.createElement('button');
-    b.type = 'button';
-    b.className = 'btn btn-secondary';
-    b.textContent = 'Download a backup';
-    const m = document.createElement('div');
-    m.className = 'hm-msg';
-    b.onclick = async () => {
-        b.disabled = true;
-        try {
-            const d = await api(`/p/${encodeURIComponent(p.id)}/server/pushraker/backup`, 'POST', {how: 'download'});
-            const blob = new Blob([JSON.stringify(d.result.backup, null, 2)], {type: 'application/json'});
-            const a = document.createElement('a');
-            a.href = URL.createObjectURL(blob);
-            a.download = d.result.name;
-            a.click();
-            setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+// Save & Apply's one confirmation, standalone's part: printers removed
+// (a backup button for each; the harnesses that go with the last printer
+// using them) and plugins uninstalled. [] when there are none
+function warnings() {
+    const P = window.SaveWarn.plural, groups = [];
+    const ps = state.printers.filter(p => removing.has(p.id));
+    if (ps.length) {
+        const extra = document.createElement('div');
+        extra.style.marginTop = '6px';
+        for (const p of ps) {
+            const b = document.createElement('button');
+            b.type = 'button';
+            b.className = 'btn btn-secondary';
+            b.style.margin = '0 8px 6px 0';
+            b.textContent = ps.length > 1 ? `Download ${p.name}'s backup` : 'Download a backup';
+            const m = document.createElement('div');
             m.className = 'hm-msg';
-            m.textContent = '✓ ' + d.result.name;
-        } catch (e) { m.className = 'hm-msg err'; m.textContent = e.message; }
-        b.disabled = false;
-    };
-    extra.append(b, m);
-    const h = harnessOf(p);
-    const last = h && !state.printers.some(x => x.id !== p.id && !removing.has(x.id) && harnessOf(x) === h);
-    const text = 'Its notification settings are deleted, and what Pushraker added to the printer (macros, Mainsail link) is removed.' + (last ? ` The ${p.harness_name || h} harness is removed too: no other printer uses that harness.` : '');
-    return confirmBox(`⚠️ Remove ${p.name}?`, text, 'Remove', extra);
+            b.onclick = async () => {
+                b.disabled = true;
+                try {
+                    const d = await api(`/p/${encodeURIComponent(p.id)}/server/pushraker/backup`, 'POST', {how: 'download'});
+                    const blob = new Blob([JSON.stringify(d.result.backup, null, 2)], {type: 'application/json'});
+                    const a = document.createElement('a');
+                    a.href = URL.createObjectURL(blob);
+                    a.download = d.result.name;
+                    a.click();
+                    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+                    m.className = 'hm-msg';
+                    m.textContent = '✓ ' + d.result.name;
+                } catch (e) { m.className = 'hm-msg err'; m.textContent = e.message; }
+                b.disabled = false;
+            };
+            extra.append(b, m);
+        }
+        const ids = new Set(ps.map(p => p.id));
+        const hs = [...new Set(ps.map(p => harnessOf(p)).filter(h => h
+            && !state.printers.some(x => !ids.has(x.id) && harnessOf(x) === h)))]
+            .map(h => (ps.find(p => harnessOf(p) === h) || {}).harness_name || h);
+        groups.push({title: P(ps, 'Remove printer', 'Remove printers'), names: ps.map(p => p.name), extra,
+            // (only what Pushraker added: a U1's firmware macros stay; a
+            // Bambu Lab printer has no macros or Mainsail link)
+            note: `${P(ps, 'Its', 'Their')} notification settings go`
+                + (ps.some(p => !/^bambu:/.test(p.url || '')) ? ', and what Pushraker added to ' + P(ps, 'it', 'them') + ' (macros, Mainsail link).' : '.')
+                + (hs.length ? ` The ${hs.join(', ')} ${P(hs, 'harness goes', 'harnesses go')} too.` : '')});
+    }
+    const gone = pxPending.filter(a => a.action === 'remove');
+    if (gone.length) groups.push({title: P(gone, 'Uninstall plugin', 'Uninstall plugins'), names: gone.map(a => a.name),
+        note: 'All ' + P(gone, 'its', 'their') + ' data goes with ' + P(gone, 'it', 'them') + ' (settings, links).' + (gone.some(a => a.id === 'helixscreen') ? ' Pushraker is removed from HelixScreen on each printer\'s screen.' : '')
+            + (gone.some(a => (a.in_use || []).length) ? ` Notifications from ${P(gone, 'this plugin', 'these plugins')} stop.` : '')});
+    // Taken off some printers (kept on the others), and Pushraker taken
+    // off printers' HelixScreen: listed too
+    const pname = id => (state.printers.find(p => p.id === id) || {}).name || id;
+    const off = pxPending.filter(a => a.action === 'printers' && a.id !== 'helixscreen' && (a.uninstall || []).length)
+        .flatMap(a => a.uninstall.map(id => `${a.name} (${pname(id)})`));
+    if (off.length) groups.push({title: P(off, 'Remove plugin from printer', 'Remove plugin from printers'), names: off,
+        note: 'Its data on ' + P(off, 'that printer', 'those printers') + ' goes (its link).'});
+    const scr = pxPending.filter(a => a.action === 'printers' && a.id === 'helixscreen' && (a.uninstall || []).length)
+        .flatMap(a => a.uninstall.map(pname));
+    if (scr.length) groups.push({title: 'Remove Pushraker from HelixScreen', names: scr});
+    return groups;
 }
 // IP addresses only (a port may follow)
 function ipOk(a) {
@@ -1102,7 +1239,9 @@ el('hm-add').onclick = async () => {
     if (state.printers.some(p => p.name.toLowerCase() === name.toLowerCase()) || pending.some(q => q.name.toLowerCase() === name.toLowerCase()))
         return addMsg('There\'s already a printer called ' + esc(name) + ': give this one another name');
     const pick = chosenHarness();
-    pending.push(Object.assign(auth(), {name, model: r.model || '', harness: pick, macros: false}));
+    // (what the probe found, for onboarding's questions at Save & Apply)
+    pending.push(Object.assign(auth(), {name, model: r.model || '', harness: pick, macros: false,
+        found: Object.assign({plugins: r.plugins || [], helixscreen: !!r.helixscreen}, r.macros_present ? {macros: false} : {})}));
     addMsg(r.harness || pick ? '' : `No printer harness found for this model. It's added as a plain Klipper printer. <a href="${HARNESS_GUIDE}" target="_blank" rel="noopener">Make a harness</a>`, 'warn');
     showDetected(null);
     for (const id of ['hm-addr', 'hm-name', 'hm-key', 'hm-user', 'hm-pass']) el(id).value = '';
@@ -1255,7 +1394,7 @@ el('hm-scan').onclick = async () => {
 // ---- plugins ------------------------------------------------------------
 // When the newest plugin list was read, and whether Pushraker checks by
 // itself (Pushraker › General)
-let pxChecked = 0, pxAutoGlobal = true, hxList = [];
+let pxChecked = 0, pxAutoGlobal = true, hxList = [], hxOtherList = [];
 // Harnesses: every one there is, here or not. A harness comes with its
 // printer and goes with it; from here it's only updated.
 function renderHarnesses() {
@@ -1308,10 +1447,23 @@ function renderHarnesses() {
         row.append(pair);
         list.append(row);
     }
+    hxOther(el('hm-hx-more'), hxOtherList);
+}
+// Under the harness list, folded: the other harnesses (and stock
+// Klipper), so it's clear which printers work out of the box. Shown only:
+// a harness comes with its printer.
+function hxOther(box, others) {
+    box.hidden = !others.length;
+    box.querySelector('summary').textContent = `Other harnesses (${others.length})`;
+    box.querySelector('div').innerHTML = others.map(h => {
+        const models = (h.models || []).concat((h.experimental || []).map(m => m + ' [experimental]'));
+        return `<div class="px-row"><div><b>${esc(h.name)}</b>${h.connector ? `<span class="px-tags"><span class="px-tag">${esc(h.connector)}</span></span>` : ''}${models.length ? `<span class="px-hx-models">${esc(models.join(' · '))}</span>` : ''}</div></div>`;
+    }).join('');
 }
 function pxTake(d) {
     plugins = d.plugins;
     hxList = d.harness_list || [];
+    hxOtherList = d.harness_other || [];
     pxChecked = d.checked || 0;
     pxAutoGlobal = d.auto_global !== false;
     renderPlugins();
@@ -1349,15 +1501,15 @@ function renderPlugins() {
         const w = x.repo ? pxPending.find(a => (a.action === 'repo' && a.url === x.id) || (a.action === 'upload' && a.name === x.id)) : pxPending.find(a => a.id === x.id && ['install', 'remove'].includes(a.action));
         // Also waiting for Save & Apply: its update, its printers
         const wUp = pxPending.find(a => a.id === x.id && a.action === 'update');
-        const wPr = pxPending.find(a => a.id === x.id && ['printers', 'auto'].includes(a.action));
+        const wPr = pxPending.find(a => a.id === x.id && ['printers', 'auto', 'link', 'option'].includes(a.action));
         const row = document.createElement('div');
         row.className = 'px-row' + (w ? ' hm-pending' : '') + (w && w.action === 'remove' ? ' hm-gone' : '');
         const tags = (x.type ? `<span class="px-tag">${x.type === 'software' ? 'Software' : 'Hardware'}</span>` : '') +
             (x.third_party ? '<span class="px-tag">Third party</span>' : '') +
-            (x.error ? '<span class="px-tag err">Failed</span>' : x.installed ? `<span class="px-tag on">Installed${x.version ? ' ' + esc(x.version) : ''}</span>` : '') +
+            (x.error ? '<span class="px-tag err">Failed</span>' : x.installed ? `<span class="px-tag on">Installed${x.version ? ' ' + esc(x.version) : ''}${x.build ? ' ' + esc(x.build) : ''}</span>` : '') +
             (x.custom ? '<span class="px-tag custom">Custom</span>' : '') +
-            (x.installed && x.update ? `<span class="px-tag up">${x.update.held ? 'Held · ' + esc(x.update.latest) + ' available' : x.update.ok ? 'Update available: ' + esc(x.update.latest) : esc(x.update.latest) + ' needs Pushraker ' + esc(x.update.requires)}</span>` : x.held ? '<span class="px-tag">Held</span>' : '') +
-            (w && w.action !== 'remove' ? '<span class="px-tag">Added when you save</span>' : '') +
+            (x.installed && x.update ? `<span class="px-tag up">${x.update.held ? 'Held · ' + esc(x.update.latest) + ' available' : x.update.ok ? 'Update available: v' + esc(x.update.latest) + (x.build ? ' ' + esc(x.build) : '') + (x.size_text ? ', ' + esc(x.size_text) : '') : esc(x.update.latest) + ' needs Pushraker ' + esc(x.update.requires)}</span>` : x.held ? '<span class="px-tag">Held</span>' : '') +
+            (w && w.action !== 'remove' ? '<span class="px-tag">Installed when you save</span>' : '') +
             (pxPending.find(a => a.id === x.id && ['version', 'release', 'revert'].includes(a.action)) ? '<span class="px-tag">Version changed when you save</span>' : '') +
             (wUp ? '<span class="px-tag">Updated when you save</span>' : '') +
             (wPr ? '<span class="px-tag">Changed when you save</span>' : '');
@@ -1368,7 +1520,7 @@ function renderPlugins() {
         const notHere = !x.installed && !x.third_party && !x.repo && x.matchable && !x.in_use.length;
         const here = !x.installed && !x.repo && x.in_use.length > 0;
         // Not installed: the version Add would install
-        const sub = [x.description, x.in_use.length ? 'For ' + x.in_use.join(', ') : '', !x.installed && !x.repo && x.version ? 'Version ' + x.version : '', x.error || ''].filter(Boolean).map(esc).join(' · ');
+        const sub = [x.description, x.in_use.length ? 'For ' + x.in_use.join(', ') : '', !x.installed && !x.repo && x.version ? 'v' + x.version + (x.build ? ' ' + x.build : '') + (x.size_text ? ', ' + x.size_text : '') : '', x.error || ''].filter(Boolean).map(esc).join(' · ');
         const link = x.url && !x.repo ? `${sub ? ' · ' : ''}<a href="${esc(x.url)}" target="_blank" rel="noopener">Project page</a>` : '';
         const guide = x.docs && !x.repo ? `${sub || link ? ' · ' : ''}<a href="${esc(x.docs)}" target="_blank" rel="noopener">Guide</a>` : '';
         const note = x.installed && x.note ? `<span class="px-note">${esc(x.note)}</span>` : '';
@@ -1397,9 +1549,9 @@ function renderPlugins() {
             pair.className = 'px-pair';
             // Green: installed on a printer; red: on none
             const dot = document.createElement('span');
-            const lit = (x.printers || []).some(p => p.on && p.fits);
+            const lit = x.global || (x.printers || []).some(p => p.on && p.fits);
             dot.className = 'px-dot' + (lit ? ' on' : '');
-            dot.title = lit ? 'Installed on a printer' : 'Not installed on any printer';
+            dot.title = x.global ? 'For every printer' : lit ? 'Added to a printer' : 'Not added to any printer';
             dot.setAttribute('role', 'img');
             dot.setAttribute('aria-label', dot.title);
             // Update: the newer plugin downloaded at Save & Apply (never
@@ -1455,8 +1607,18 @@ async function pxGear(x) {
     const box = document.createElement('div');
     const list = document.createElement('div');
     list.className = 'px-gear-list';
-    // Each printer: Install when it isn't there; when it is, Uninstall,
-    // and Update when its copy is older. Waits for Save & Apply.
+    // Each printer's link to its web page (Web UI), where it has one
+    const ql = pxPending.filter(a => a.action === 'link' && a.id === x.id);
+    const links = {};
+    for (const p of x.printers || []) {
+        if (screen || !p.link) continue;
+        const w = ql.find(a => a.printer === p.id);
+        links[p.id] = PluginLink(p.link, w ? w.url : undefined);
+    }
+    // Each printer: Add when it isn't on it; when it is, Remove (HelixScreen:
+    // Install / Uninstall on its screen, and Update when its copy is
+    // older). Waits for Save & Apply. (A plugin is installed in Pushraker,
+    // and added to or removed from a printer)
     const draw = () => {
         list.textContent = '';
         for (const p of x.printers) {
@@ -1467,7 +1629,8 @@ async function pxGear(x) {
             row.className = 'px-gear-row';
             const label = screen ? `<span>${esc(p.name)}</span>`
                 : `<span>${esc(p.name)}${here && ver ? ` <small>(${esc(ver)})</small>` : ''}</span>`;
-            const waiting = inst.has(p.id) ? (here ? 'Updated when you save' : 'Installed when you save') : unin.has(p.id) ? 'Uninstalled when you save' : '';
+            const waiting = inst.has(p.id) ? (here ? 'Updated when you save' : screen ? 'Installed when you save' : 'Added when you save')
+                : unin.has(p.id) ? (screen ? 'Uninstalled when you save' : 'Removed when you save') : '';
             // HelixScreen: whether the printer has HelixScreen, then
             // whether Pushraker's plugin is on it
             const what = waiting || (screen
@@ -1475,8 +1638,8 @@ async function pxGear(x) {
                     : here ? `HelixScreen detected\nPlugin ${p.behind ? 'update available' : 'installed'}${ver ? ' (' + ver + ')' : ''}`
                     : 'HelixScreen detected\nPlugin not installed')
                 : !p.fits ? (x.type === 'software' ? 'Not detected' : 'Hardware not detected')
-                : here ? (p.behind ? 'Update available' : 'Installed')
-                : (x.type === 'software' ? 'Detected' : 'Hardware detected') + '\nNot installed');
+                : here ? (p.behind ? 'Update available' : 'Added')
+                : (x.type === 'software' ? 'Detected' : 'Hardware detected') + '\nNot added');
             row.innerHTML = label + `<span class="px-st ${waiting ? '' : here ? (p.behind ? 'up' : 'ok') : ''}">${esc(what)}</span>`;
             const btns = document.createElement('span');
             btns.className = 'px-gear-btns';
@@ -1484,12 +1647,13 @@ async function pxGear(x) {
             if (waiting) b('Undo', 'btn-undo', () => { inst.delete(p.id); unin.delete(p.id); });
             else if (here) {
                 if (screen && p.behind) b('Update', 'btn-primary', () => inst.add(p.id));
-                b('Uninstall', 'btn-secondary', () => unin.add(p.id));
-            } else b('Install', 'btn-primary', () => inst.add(p.id),
-                // Nothing to install it for: not offered
+                b(screen ? 'Uninstall' : 'Remove', 'btn-secondary', () => unin.add(p.id));
+            } else b(screen ? 'Install' : 'Add', 'btn-primary', () => inst.add(p.id),
+                // Nothing to add it for: not offered
                 p.fits ? '' : screen ? 'HelixScreen isn\'t on this printer' : 'This printer doesn\'t have its hardware');
             row.append(btns);
             list.append(row);
+            if (here && links[p.id]) list.append(links[p.id].el);
         }
     };
     draw();
@@ -1497,7 +1661,7 @@ async function pxGear(x) {
     auto.className = 'px-gear-auto';
     const on = qa ? qa.on : x.auto;
     auto.innerHTML = `<label${pxAutoGlobal ? '' : ' class="px-dim"'}><input type="checkbox"${on && pxAutoGlobal ? ' checked' : ''}${pxAutoGlobal ? '' : ' disabled'}> Automatically check for updates</label>`
-        + (pxAutoGlobal ? '' : '<button type="button" class="nt-i" aria-label="Why it\'s off">?</button><div class="nt-tip">Check for updates automatically is off in <b>Pushraker › General</b>.</div>');
+        + (pxAutoGlobal ? '' : '<button type="button" class="nt-i" aria-label="Why it\'s off">?</button><div class="nt-tip">Check for updates automatically is off in <b>Pushraker › About</b>.</div>');
     const tipBtn = auto.querySelector('.nt-i');
     if (tipBtn) tipBtn.onclick = () => auto.querySelector('.nt-tip').classList.toggle('open');
     // Remove plugin: asked about at Save & Apply, like every removal
@@ -1509,7 +1673,24 @@ async function pxGear(x) {
         rm.querySelector('a').onclick = () => { gone = !gone; rmDraw(); };
     };
     rmDraw();
+    // The plugin's own settings (its manifest's options): a tick box each,
+    // with its ?
+    const qo = pxPending.filter(a => a.action === 'option' && a.id === x.id);
+    const opts = document.createElement('div');
+    opts.className = 'px-gear-auto';
+    for (const o of x.options || []) {
+        const q = qo.find(a => a.key === o.id);
+        const row = document.createElement('div');
+        row.innerHTML = `<label><input type="checkbox" data-key="${esc(o.id)}"${(q ? q.value : o.value) ? ' checked' : ''}> ${esc(o.label || o.id)}</label>`
+            + (o.info ? '<button type="button" class="nt-i" aria-label="About">?</button><div class="nt-tip"></div>' : '');
+        if (o.info) {
+            row.querySelector('.nt-tip').textContent = o.info;
+            row.querySelector('.nt-i').onclick = () => row.querySelector('.nt-tip').classList.toggle('open');
+        }
+        opts.append(row);
+    }
     if ((x.printers || []).length) box.append(list);
+    if ((x.options || []).length) box.append(opts);
     if (!x.third_party) box.append(auto);
     box.append(rm);
     // Install another version: far left of the buttons (ours only)
@@ -1534,7 +1715,15 @@ async function pxGear(x) {
         renderPlugins(); dirty();
         return;
     }
-    pxPending = pxPending.filter(a => a !== qp && a !== qa);
+    pxPending = pxPending.filter(a => a !== qp && a !== qa && !ql.includes(a) && !qo.includes(a));
+    for (const o of x.options || []) {
+        const v = opts.querySelector(`input[data-key="${CSS.escape(o.id)}"]`).checked;
+        if (v !== !!o.value) pxPending.push({action: 'option', id: x.id, name: x.name, key: o.id, value: v});
+    }
+    for (const [pid, lk] of Object.entries(links)) {
+        const url = lk.value();
+        if (url !== undefined) pxPending.push({action: 'link', id: x.id, name: x.name, printer: pid, url});
+    }
     if (inst.size || unin.size) pxPending.push({action: 'printers', id: x.id, name: x.name, install: [...inst], uninstall: [...unin]});
     const now = auto.querySelector('input').checked;
     if (!x.third_party && pxAutoGlobal && now !== x.auto) pxPending.push({action: 'auto', id: x.id, name: x.name, on: now});
@@ -1646,7 +1835,40 @@ function settingsChanged() {
 }
 function anyChange() {
     const {portChanged, pwChanged, addrChanged} = settingsChanged();
-    return portChanged || pwChanged || addrChanged || pending.length > 0 || removing.size > 0 || pxPending.length > 0 || tsChanged();
+    return portChanged || pwChanged || addrChanged || pending.length > 0 || removing.size > 0 || pxPending.length > 0 || tsChanged() || dbgMbChanged();
+}
+// Debug logging on Pushraker's own page (no printer yet; a printer's page
+// has its own, the same state): on or off at once, its size with Save &
+// Apply, as on a printer's page
+// (var and a function declaration: anyChange can run before this line)
+var dbgMb = null;
+function dbgMbChanged() { return !EMBED && dbgMb !== null && !!el('hm-debug') && String(el('hm-debug-mb').value).trim() !== String(dbgMb); }
+function dbgShow(r) {
+    if (!el('hm-debug')) return;
+    const on = !!(r || {}).debug;
+    dbgMb = (r || {}).mb || 150;
+    el('hm-debug').checked = on;
+    el('hm-debug-mb').value = dbgMb;
+    el('hm-debug-mb').disabled = !on;
+    el('hm-debug-mb').closest('.ab-mb').classList.toggle('off', !on);
+    const free = (r || {}).free_mb;
+    el('hm-debug-free').textContent = free >= 0 ? `(${free >= 1024 ? (free / 1024).toFixed(1) + ' GB' : free + ' MB'} free on disk)` : '';
+}
+if (!EMBED && el('hm-debug')) {
+    api('/api/logging').then(dbgShow).catch(() => {});
+    el('hm-debug-mb').addEventListener('input', () => dirty());
+    el('hm-debug').addEventListener('change', async () => {
+        const on = el('hm-debug').checked, mb = el('hm-debug-mb').value;
+        try {
+            dbgShow(await api('/api/logging', 'POST', {debug: on}));
+            el('hm-debug-mb').value = mb;
+            el('savemsg').textContent = `Debug logging ${on ? 'on' : 'off'}`;
+        } catch (e) {
+            el('hm-debug').checked = !on;
+            el('savemsg').textContent = 'Debug logging: ' + e.message;
+        }
+        dirty();
+    });
 }
 function dirty() {
     if (EMBED) { P.markDirty(); return; }
@@ -1658,6 +1880,7 @@ for (const id of ['hm-port', 'hm-pw']) el(id).addEventListener('input', dirty);
 function discard() {
     pending = []; removing = new Set(); pxPending = [];
     tsSel = null; tsSiteEdited = false; if (tsData) { tsShow(tsData); tsSiteCheck(); }
+    if (dbgMb !== null && el('hm-debug-mb')) el('hm-debug-mb').value = dbgMb;
     addMsg(''); if (el('savemsg')) el('savemsg').textContent = '';
     resetSettings(); fillPick(); render(); renderPlugins();
 }
@@ -1666,14 +1889,6 @@ if (!EMBED) el('discard').onclick = async () => {
     if (!anyChange() || !await confirmBox('⚠️ Discard changes?', '', 'Discard changes')) return;
     discard();
 };
-// Each printer being added: whether to add its macros
-function askMacros(q) {
-    return ask('Adding printer ' + q.name, `${esc(q.model || 'This printer')} requires added macros to take a picture of completed or cancelled prints. <a href="${MACROS_GUIDE}" target="_blank" rel="noopener">Learn more</a>`, 'Add macros');
-}
-// A plugin for hardware a printer just added has (asked, never assumed)
-function askPlugin(name, plugin) {
-    return ask('Adding printer ' + name, `${esc(name)} has hardware the ${esc(plugin.name)} plugin supports. Install the plugin? <a href="${PLUGINS_GUIDE}" target="_blank" rel="noopener">Learn more</a>`, 'Install plugin');
-}
 function ask(title, html, yesText) {
     return new Promise(resolve => {
         el('hm-mq-title').textContent = title;
@@ -1695,6 +1910,12 @@ async function apply(say, rep, lines) {
     const {portChanged, pwChanged, addrChanged} = settingsChanged();
     const pw = el('hm-pw').value, pwOn = el('hm-pwuse').checked;
     let changed = false;
+    if (dbgMbChanged()) {
+        try {
+            dbgShow(await api('/api/logging', 'POST', {mb: el('hm-debug-mb').value.trim()}));
+            rep('ok', '✓ Maximum log size: ' + esc(String(dbgMb)) + ' MB');
+        } catch (e) { rep('err', 'Maximum log size: ' + esc(e.message)); }
+    }
     if (addrChanged) {
         try {
             const d = await api('/api/address', 'POST', {address: el('hm-own-addr').value.trim()});
@@ -1721,7 +1942,8 @@ async function apply(say, rep, lines) {
         }
         try {
             const d = await api('/api/printers/' + encodeURIComponent(id) + '?unhooked=1', 'DELETE');
-            say('Removed ' + p.name + (d.harness_removed ? ` and the ${d.harness_removed} harness` : ''));
+            // (the harness: in the report line below, not twice)
+            say('Removed ' + p.name);
             rep('ok', `✓ ${esc(p.name)} removed` + (d.harness_removed ? ' · harness removed' : ''));
             if (left.length) rep('warn', `⚠️ Still on ${esc(p.name)}: ${esc(left.join(', '))}. [Removing by hand](${REMOVE_GUIDE})`);
             changed = true;
@@ -1779,18 +2001,8 @@ async function apply(say, rep, lines) {
             });
             if (j.error) rep('err', '' + esc(j.error));
             // Hardware the new printers have: its plugin, if the user wants it
-            for (const r of (j.result || [])) {
-                for (const x of (r.ok && r.plugins) || []) {
-                    if (!await askPlugin(r.name, x)) { say(`${x.name}: not installed (Plugins tab, any time)`); continue; }
-                    try {
-                        say(`Downloading the ${x.name} plugin…`);
-                        // Offered for this printer: on it from the start
-                        const d = await api('/api/plugins', 'POST', {action: 'install', id: x.id, for: [r.name]});
-                        if (d.error) throw new Error(d.error);
-                        (d.lines || []).forEach(l => say(l));
-                    } catch (e) { rep('err', `${esc(x.name)} plugin not installed: ${esc(e.message)}`); }
-                }
-            }
+            // What onboarding couldn't do (its lines are in the console)
+            (j.result || []).forEach(r => (r.errors || []).forEach(t => rep('err', `${esc(r.name)}: ${esc(t)}`)));
         } catch (e) { say('!! ' + e.message); rep('err', '' + esc(e.message)); failed.push(...sent); }
     }
     // The ones that failed stay, with any added while this ran
@@ -1807,22 +2019,25 @@ async function apply(say, rep, lines) {
 }
 // Before Save & Apply: a password that can't be empty, and each printer
 // being added asks about its macros. false: not ready ("why" said)
-async function ready(why) {
+async function ready(why, warned) {
     const {pwChanged} = settingsChanged();
     if (!addrCheck()) { why(el('hm-own-addr-err').textContent); return false; }
     if (pwChanged && el('hm-pwuse').checked && !state.password && !el('hm-pw').value) { why('Enter a password, or untick Use a password'); return false; }
     if (tsSiteChanged() && !tsSiteCheck()) { why('Tailscale: the site number must be 1 to 65535'); return false; }
-    // Plugins removed: one box for all of them
-    const gone = pxPending.filter(a => a.action === 'remove');
-    if (gone.length) {
-        const users = [...new Set(gone.flatMap(a => a.in_use || []))];
-        if (!await confirmBox(`⚠️ Remove ${gone.map(a => a.name).join(', ')}?`,
-            users.length ? `Notifications from ${gone.length > 1 ? 'these plugins' : 'this plugin'} stop.` : 'Deleted from this computer.', 'Remove')) { why('Nothing removed'); return false; }
-    }
-    for (const q of pending) q.macros = q.kind === 'bambu' ? false : await askMacros(q);
+    // What this save does that can't be taken back: one box, Save &
+    // Apply behind the countdown, Go back saves nothing (decided 21 Dec:
+    // confirmed here, never when queued). warned: a printer's page
+    // asked already, with its own changes
+    const groups = warned ? [] : warnings();
+    if (groups.length && !await confirmBox('⚠️ Save these changes?', '', 'Save & Apply', window.SaveWarn.box(groups), false, null, 'Go back')) { why('Nothing saved'); return false; }
+    // Each printer being added: onboarding's questions, before anything
+    // runs (the answers go with it to /api/apply)
+    for (const q of pending)
+        Object.assign(q, await Onboard.ask(Object.assign({name: q.name, model: q.model},
+            q.kind === 'bambu' ? {macros: false} : (q.found || {})), ask));
     return true;
 }
-window.PushrakerHome = {anyChange, apply, ready, discard, loadPlugins, unhookSteps,
+window.PushrakerHome = {anyChange, apply, ready, warnings, discard, loadPlugins, unhookSteps,
     removing: () => new Set(removing), printers: () => state.printers,
     reload: () => load().then(() => { fillPick(); loadPlugins(); })};
 // The page opened on the Plugins tab: its list (the tab's click never came)

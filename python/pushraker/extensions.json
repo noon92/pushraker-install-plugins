@@ -7,26 +7,26 @@
    "files": {
     "NOTICE.md": "191b2a61a746e8514ff2f5fc9b863eca4c01f9c7617d34398fe35e09412589a3",
     "__init__.py": "bdb13f1c2e5c15ee1467ad428c64ba6396d514b40156aedfab65bf777ba36a16",
-    "client.py": "9ee0aaca2fce449c0acbab78df0ad5d61ee92e6f78cb84ab263270d53761f6eb",
+    "client.py": "eb4b2d134e0d977667af6fd338063dd20ea6be06147d9962288f03dae637f7e3",
     "diagnostics.py": "d1e93d5cfe081bf7a2a54538c2f6bee25d03826396bd9364cd9668893bb7aec0",
-    "harness.json": "0e38c2bb817f7e6e5cac324d41c5f4e105c7c233a24af9eedd28c29e2549ff19",
+    "harness.json": "78799d62988f1c62047ba29dc4cf81d3ac7cf75d9cd64b6c1f61dcba80468acf",
     "hms_en.json.gz": "542bdf7447de74a28698f971960f326225deb3534b8d043b5db98f50b7212aae",
     "moonraker.py": "26ae906cf279ab575616d6f4cc256c649c4ee79a65f6fe3a727ace72b87d5ad8",
-    "printer.py": "40b6f5ad6c3ffba383dcfdcdd2bdbc4b57db8303e1d8d0f022f21566530c3b52",
-    "protocol.py": "e7d7f2d397f16c4c8049249be57be7a889835e2ef8c175104f8ed64e1ece0425"
+    "printer.py": "44f96fbb604c97c08571baa833f6ab96f0677a8a2e0f7cde1ba23d65eab73e47",
+    "protocol.py": "7e65040351dded099c2409f43ca52ca0c10a64ea3225fe9c96d226b993318920"
    },
    "id": "bambu",
    "kind": "harness",
    "name": "Bambu Lab",
    "rows": [],
-   "size": 192062,
+   "size": 199738,
    "standalone_requires": [
     {
      "import": "paho",
      "pip": "paho-mqtt>=1.6"
     }
    ],
-   "version": "1.4.1"
+   "version": "1.6.4"
   },
   {
    "connector": "bambu",
@@ -63,6 +63,40 @@
   },
   {
    "connector": "bambu",
+   "description": "Bambu Lab H2D, H2D Pro, H2S and H2C, with or without an AMS: status, HMS errors, both nozzles (Right nozzle, Left nozzle) on the H2D, the chamber temperature, the camera (through the FFmpeg plugin), the job's thumbnail. Experimental: built from an H2D's data.",
+   "experimental": [
+    "Bambu Lab H2D",
+    "Bambu Lab H2D Pro",
+    "Bambu Lab H2S",
+    "Bambu Lab H2C"
+   ],
+   "files": {
+    "__init__.py": "ea687c4327cb9040df8fa2d8ae4d4383e896bddf99a33e5fd75bc6dc24cc5663",
+    "harness.json": "922e8626b172341f24f0a48d548906b16e9bc3b3218f4da5226c63dcebccafef"
+   },
+   "id": "bambu_h2",
+   "kind": "harness",
+   "maker": "Bambu Lab",
+   "match": {
+    "objects_any": [
+     "bambu_model h2d",
+     "bambu_model h2d_pro",
+     "bambu_model h2s",
+     "bambu_model h2c"
+    ]
+   },
+   "models": [],
+   "name": "Bambu Lab H2D / H2S",
+   "rows": [
+    "calibration",
+    "spool_switch",
+    "warning"
+   ],
+   "size": 3177,
+   "version": "1.0.1"
+  },
+  {
+   "connector": "bambu",
    "description": "Bambu Lab P1P and P1S, with or without an AMS: status, HMS errors, the camera, the job's thumbnail. Experimental: the A1's protocol and camera, not yet tested on one.",
    "experimental": [
     "Bambu Lab P1P",
@@ -92,11 +126,99 @@
    "version": "1.0.0"
   },
   {
+   "connector": "bambu",
+   "description": "Bambu Lab P2S, with or without an AMS: status, HMS errors, the chamber temperature, the camera (through the FFmpeg plugin), the job's thumbnail. Experimental: built from a P2S's data.",
+   "experimental": [
+    "Bambu Lab P2S"
+   ],
+   "files": {
+    "__init__.py": "c18b3ff7412e25f1a0aab3533d8cecfd48da6fef2cb56ed6aa6c3165afe784c9",
+    "harness.json": "bf59eb4e4d2375f11b9ff0144ca0d221cc2e17af3eb07f65739ae0d30c808deb"
+   },
+   "id": "bambu_p2s",
+   "kind": "harness",
+   "maker": "Bambu Lab",
+   "match": {
+    "objects_any": [
+     "bambu_model p2s"
+    ]
+   },
+   "models": [],
+   "name": "Bambu Lab P2S",
+   "rows": [
+    "calibration",
+    "spool_switch",
+    "warning"
+   ],
+   "size": 2143,
+   "version": "1.0.0"
+  },
+  {
+   "connector": "bambu",
+   "description": "Bambu Lab X1, X1 Carbon and X1E, with or without an AMS: status, HMS errors, the chamber temperature, the camera (through the FFmpeg plugin), the job's thumbnail. Experimental: not yet tested on one.",
+   "experimental": [
+    "Bambu Lab X1",
+    "Bambu Lab X1 Carbon",
+    "Bambu Lab X1E"
+   ],
+   "files": {
+    "__init__.py": "919d5fdadb2f61a5b4f560a7837cbe5228449ed89198569efa933103feba74e8",
+    "harness.json": "e29d4333f3a7e7d456eb57e6aee090e02c422e4eacdebdf549d0ff70dc57ee25"
+   },
+   "id": "bambu_x1",
+   "kind": "harness",
+   "maker": "Bambu Lab",
+   "match": {
+    "objects_any": [
+     "bambu_model x1",
+     "bambu_model x1c",
+     "bambu_model x1e"
+    ]
+   },
+   "models": [],
+   "name": "Bambu Lab X1 / X1 Carbon / X1E",
+   "rows": [
+    "calibration",
+    "spool_switch",
+    "warning"
+   ],
+   "size": 2412,
+   "version": "1.0.0"
+  },
+  {
+   "connector": "bambu",
+   "description": "Bambu Lab X2D, with or without an AMS: status, HMS errors, both nozzles (Right nozzle, Left nozzle), the chamber temperature, the camera (through the FFmpeg plugin), the job's thumbnail. Experimental: built from an X2D's data.",
+   "experimental": [
+    "Bambu Lab X2D"
+   ],
+   "files": {
+    "__init__.py": "75f1aeb416b5c4a07ceb0973642bf78382ea07e2577655dfd0def1e2a7cc4e07",
+    "harness.json": "5e3ca2621519c3077a17c3bb4e093f97ae4678552f8dc67f40115dfab8aabc49"
+   },
+   "id": "bambu_x2d",
+   "kind": "harness",
+   "maker": "Bambu Lab",
+   "match": {
+    "objects_any": [
+     "bambu_model x2d"
+    ]
+   },
+   "models": [],
+   "name": "Bambu Lab X2D",
+   "rows": [
+    "calibration",
+    "spool_switch",
+    "warning"
+   ],
+   "size": 2815,
+   "version": "1.0.1"
+  },
+  {
    "connector": "moonraker",
    "description": "Creality Hi: the CFS, the RFID spool reader and the camera.",
    "files": {
-    "__init__.py": "994ff33ab260f380a909239d5c7da7a031777cf5c1e7e660988ecf0d92dc42b7",
-    "harness.json": "228e417329dfdba040806d6fff10c23eb35cb65c3b1f66b54e1c4ba1496ec262"
+    "__init__.py": "0034e518ce21540085e17cbf4aa4e8d501e6974d0351e093ea11f012a4ae4636",
+    "harness.json": "303cdfa556f74d7d541e5a8e431520615f2648c25be69b1e77323bc59fbc36b7"
    },
    "id": "creality",
    "kind": "harness",
@@ -112,14 +234,14 @@
    ],
    "name": "Creality Hi",
    "rows": [],
-   "size": 30774,
+   "size": 30899,
    "standalone_requires": [
     {
      "import": "aiortc",
      "pip": "aiortc>=1.6"
     }
    ],
-   "version": "1.0.2"
+   "version": "1.0.4"
   },
   {
    "connector": "moonraker",
@@ -201,8 +323,8 @@
    "connector": "moonraker",
    "description": "FLSUN T1 and T1 Pro (delta): the model; its power-loss record and A, B and C drivers are handled generically.",
    "files": {
-    "__init__.py": "3f2fb0ffd716768020b0f003133328975fc414af8c6db8869515b2b53a0250aa",
-    "harness.json": "2345db84810f7610e6bee597e94eeceda899d59191d05ae79d7e1c76ee6c23a3"
+    "__init__.py": "f5f058907062bc9b6da629e746122c7f343997b8489a7efe6a1e03a641f018e2",
+    "harness.json": "fbae5c8db1ce84eba4a04614afb24ff22e36dd1a5b020fec0770c931d5c389b8"
    },
    "id": "flsun_t1",
    "kind": "harness",
@@ -210,7 +332,8 @@
    "match": {
     "objects_any": [
      "t1_power_loss",
-     "t1_box_light"
+     "t1_box_light",
+     "deltakit_box_light"
     ]
    },
    "models": [
@@ -218,38 +341,44 @@
    ],
    "name": "FLSUN T1",
    "rows": [],
-   "size": 2881,
-   "version": "1.0.0"
+   "size": 3067,
+   "version": "1.0.1"
   },
   {
    "connector": "moonraker",
+   "covers": {
+    "models": [
+     "Any printer with Klipper and Moonraker"
+    ],
+    "name": "Stock Klipper"
+   },
    "description": "Klipper printers, through Moonraker: the connector the printer harnesses run on.",
    "files": {
     "__init__.py": "acc20f135157291c1680300b297ac10425861113b2c309c483f330e0ba249ee3",
     "api_check.py": "96f5f44decd5c16ad0f3d0ce6450b78b1f354021dedb39648da27c5926755315",
-    "client.py": "1e3251b62e66733bc1c857efeba6b723b0461486ee651c81c80d79b6d0b3de26",
-    "diagnostics.py": "b6427e58aaa9d8f12011774d59bfa6ec6e2b3adcac0dd074f0b292b90d77d7fe",
-    "harness.json": "208992ff33ec5cade7ddba59caa44b2c7c901cae935e4a25ed3d5929b79b5798",
+    "client.py": "4a188f138df17fb5cbcd00158fa3d08d3763e193f4ba4545878a82312d3f7333",
+    "diagnostics.py": "a93e16df3c118a7d34111996aa2ff03c8ddbbd70f7930e71fd8872ddffcd3f07",
+    "harness.json": "ab12b3308e99b6a8ace1e9dfa9b6fca2b681e104afbc64ba36944910112489e0",
     "pushraker.cfg": "7196fac006b9214b3f42f96fbe012a8c9f6e01d31a1ea7c88ef7b4a8a29429a8",
-    "shim.py": "87cf2ceedbdcc876e99bd54ccd4d80c229a3102526a236efa85ba2c057abf9ef",
-    "tornado_http.py": "30e20ace569c3f4a7af5a397e7b6b241928619235bfdc9017f75cf1ae99db4ae"
+    "shim.py": "7c2eed2b76d114fcd2b0a4fa88863e391bda7d2f0f124d524e88543d582efbe6",
+    "tornado_http.py": "bab789bf511ad737b3a791ed4e00d6bc990d5a2261d0f6471d875c4ae901c13a"
    },
    "id": "moonraker",
    "kind": "harness",
    "name": "Moonraker",
    "rows": [],
-   "size": 110767,
-   "version": "1.6.6"
+   "size": 120695,
+   "version": "1.6.16"
   },
   {
    "connector": "moonraker",
-   "description": "Qidi Q2: its chamber heater and the Qidi Box (Happy Hare). Seen only on a Q2 running mainline Klipper with Happy Hare driving the Box; a stock Q2 (Qidi's own Box handling) is untested.",
+   "description": "Qidi Q2: its chamber heater and the Qidi Box (Happy Hare). Tested on a Q2 running mainline Klipper with Happy Hare driving the Box; a Q2 on Qidi's own firmware is experimental.",
    "experimental": [
-    "Qidi Q2"
+    "Qidi Q2 (stock firmware)"
    ],
    "files": {
     "__init__.py": "a3b2ec8062e5e06a2c262a58da04a3f00310a64eb262a5cae63bcf4b633f8309",
-    "harness.json": "430a6752006a943d354bc9df0d9fe0b8304a3b44afc92899d5a7bf96c372afc0"
+    "harness.json": "9406c57ea34a82e421072f338a2f11b6ec49221130c33881f034dd51bcb9272b"
    },
    "id": "qidi",
    "kind": "harness",
@@ -261,12 +390,12 @@
     ]
    },
    "models": [
-    "Qidi Q2"
+    "Qidi Q2 (mainline Klipper, Happy Hare)"
    ],
    "name": "Qidi Q2",
    "rows": [],
-   "size": 1464,
-   "version": "1.1.0"
+   "size": 1504,
+   "version": "1.1.1"
   },
   {
    "connector": "moonraker",
@@ -275,9 +404,9 @@
     "snapmaker:exception_notification"
    ],
    "files": {
-    "__init__.py": "d12e2eb163fa7cf4303af93f655c336fc4907389724865f21a68f65c4f589bab",
+    "__init__.py": "1dba0432ace1a45cbbaac41704843b06db6b6e37ec0094cac41ff3f6d6a29009",
     "exception_en-GB.json": "dbd945ec055139d837088dca7ff58ceb5afdd3f98021d104ce9b688b1ec51ba3",
-    "harness.json": "6e3d8d10c4ea7f702f25187ea1733e2852147642c058da2f3d537384209ef085"
+    "harness.json": "7583fad33257c42d7d510ce438400094c032ae4c6dc8a8e2952c80224f61a1e2"
    },
    "id": "snapmaker_u1",
    "kind": "harness",
@@ -300,15 +429,15 @@
     "spool_switch",
     "warning"
    ],
-   "size": 92152,
-   "version": "1.0.2"
+   "size": 92785,
+   "version": "1.0.5"
   },
   {
    "description": "Anycubic ACE units on the Snapmaker U1's extended firmware (multiACE): their slots in notifications.",
    "docs": "plugins.md#multiace",
    "files": {
-    "__init__.py": "8dc109d5e16a32ca3d1e86ec009a6622e980a9e3ad999da7de2024c433b0a298",
-    "plugin.json": "5ef90d91078af66f9cb3fc24f98e1fade9510fbdbfe5a42810c6d012d3dbd1c4"
+    "__init__.py": "a58598387f5f4d015ed96de3fb0529c892a498f408fcc18d44a0cf9fda927a2f",
+    "plugin.json": "96676f5ece0a8cf38d6885761d391f11f09b664ddf7978792852318bd89066d6"
    },
    "id": "ace",
    "kind": "plugin",
@@ -319,10 +448,10 @@
    },
    "name": "multiACE",
    "rows": [],
-   "size": 9236,
+   "size": 9602,
    "type": "hardware",
    "url": "https://github.com/decay71/multiACE",
-   "version": "1.2.0"
+   "version": "1.2.1"
   },
   {
    "description": "AFC (Box Turtle and others): lanes loaded and unloaded, and backup lanes taking over, in notifications.",
@@ -390,6 +519,85 @@
    "type": "hardware",
    "url": "https://github.com/DIEHARDave/ff-vds",
    "version": "1.0.1"
+  },
+  {
+   "builds": {
+    "aarch64": {
+     "file": "ffmpeg-aarch64.gz",
+     "program": "ffmpeg",
+     "sha256": "d16272a638cf67d3b4a8e1fbb9b6ba0134cc7abc37cb11ad01d2a74f21893e9b",
+     "size": 1575032
+    },
+    "armv6": {
+     "file": "ffmpeg-armv6.gz",
+     "program": "ffmpeg",
+     "sha256": "c8cb1d8b7518fb03f47bda62fe1fcadf931c44282a03da5611b15bb44c788701",
+     "size": 1557193
+    },
+    "armv7": {
+     "file": "ffmpeg-armv7.gz",
+     "program": "ffmpeg",
+     "sha256": "b69ea3a444dd77e983fc2d1a11a65f0a7c711410f9ef81aecbf65d22223e54b4",
+     "size": 1555464
+    },
+    "darwin-arm64": {
+     "file": "ffmpeg-darwin-arm64.gz",
+     "program": "ffmpeg",
+     "sha256": "3d5cd5c0e7fd4f2c81f3336409b66b39af6a9ed13b64ff4136c6fa270132d638",
+     "size": 1421262
+    },
+    "darwin-x86_64": {
+     "file": "ffmpeg-darwin-x86_64.gz",
+     "program": "ffmpeg",
+     "sha256": "d0ab5fe6d3a9f9a1019d61188fb218c7cb96bb192c15cdb6b7ac0df910612d40",
+     "size": 1478787
+    },
+    "mipsel": {
+     "file": "ffmpeg-mipsel.gz",
+     "program": "ffmpeg",
+     "sha256": "7006f107b2462da9c08f652273b6efa24b717256e3301db1c221e6380999cde0",
+     "size": 1768905
+    },
+    "riscv64": {
+     "file": "ffmpeg-riscv64.gz",
+     "program": "ffmpeg",
+     "sha256": "d39257588a01251d44668a7c9f2068adb5d229ad07628f507508bae1fb686282",
+     "size": 1568314
+    },
+    "windows-x86_64": {
+     "file": "ffmpeg-windows-x86_64.gz",
+     "program": "ffmpeg.exe",
+     "sha256": "67eacb21203979025ea53c2ca504fc4df51faa3a74416fef7b51fbf5c4100fb6",
+     "size": 1509692
+    },
+    "x86_64": {
+     "file": "ffmpeg-x86_64.gz",
+     "program": "ffmpeg",
+     "sha256": "84269c1253843d94f790a26de00e2830adefacba573d5c2ea498f3c22d51ea9b",
+     "size": 1547944
+    }
+   },
+   "description": "Pictures from cameras that only offer RTSP (Bambu Lab X1, H2 and P2, and others). One for every printer.",
+   "docs": "plugins.md#ffmpeg",
+   "files": {
+    "__init__.py": "7399731eb40c09d3055d9bdbd8461d624082bacb907d40e1685b0f7f2c0ee9f8",
+    "plugin.json": "f2d0f22e7a7b4be02fe1f49accf67458f4f6bdc097d554f3dab182f7a3f1503b"
+   },
+   "global": true,
+   "id": "ffmpeg",
+   "kind": "plugin",
+   "match": {
+    "objects_any": [
+     "rtsp_camera"
+    ]
+   },
+   "name": "FFmpeg",
+   "release": "ffmpeg-7.1.1-2",
+   "rows": [],
+   "size": 7795,
+   "type": "software",
+   "url": "https://ffmpeg.org",
+   "version": "1.1.5"
   },
   {
    "description": "MMUs run by Happy Hare (the Qidi Box, ERCF, Tradrack and others): their slots, and their dryers (drying done, humidity high), in notifications.",

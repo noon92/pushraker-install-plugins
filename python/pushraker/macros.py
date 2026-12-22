@@ -133,6 +133,8 @@ async def status(client: Any, objects: Sequence[str] = (),
             "version": mine, "printer_version": there,
             "included": included, "printer_cfg": cfg is not None,
             "elsewhere": elsewhere,
+        # Klipper has them now (not only the file: a restart since)
+        "loaded": MACRO_OBJECT in set(objs),
         "console": console,
         # A pushraker installed on the printer too (it holds the remote
         # method): it shares these macros
@@ -201,3 +203,21 @@ async def remove(client: Any, objects: Sequence[str] = (),
                       else line for line in cfg.splitlines(keepends=True))
         await client.upload("config", "printer.cfg", cfg.encode())
     return await status(client, objects, model, own_only)
+
+
+async def restart_if_idle(client: Any) -> bool:
+    """Klipper restarted (RESTART: reloads the config, enough for macros;
+    no need to reset the MCUs) so macros just added take effect, unless
+    the printer is busy: printing or paused, or doing anything at all
+    (idle_timeout "Printing": homing, a mesh, heating). Then they wait
+    for the next restart. True: restarted."""
+    st = await client.call("printer.objects.query", {
+        "objects": {"print_stats": ["state"], "idle_timeout": ["state"]}})
+    status = (st or {}).get("status") or {}
+    if (status.get("print_stats") or {}).get("state") in ("printing",
+                                                          "paused") \
+            or (status.get("idle_timeout") or {}).get("state") == "Printing":
+        return False
+    await client.call("printer.restart")
+    return True
+

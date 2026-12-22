@@ -47,7 +47,7 @@ from typing import Any, Callable, Dict, List, Optional
 from . import tornado_http as web_client
 
 from pushraker import compat, debuglog, discover
-from .client import MoonrakerClient, RpcError
+from .client import MoonrakerClient, NotConnected, RpcError
 
 # The macros' remote method (pushraker.cfg here, _NTFY_SEND)
 REMOTE_METHOD = "pushraker"
@@ -641,6 +641,11 @@ class Shim:
             args = dict(params) if isinstance(params, dict) else {}
             if name == "config" and action == "POST":
                 args = await _screen_only(handler, args)
+            elif name == "test":
+                # The saved settings, nothing passed in: whoever reaches
+                # the printer's Moonraker could otherwise send through
+                # the owner's email account to an address of their own
+                args = {}
             return await handler(_Request(action, args))
         return call
 
@@ -752,12 +757,14 @@ class Shim:
 
     async def _on_connect(self) -> None:
         self._connected_at = time.monotonic()
-        # Back after a time unreachable: Connection lost / restored decides
-        if self._lost_at is not None:
-            down, self._lost_at = time.time() - self._lost_at, None
-            await self.emit("pushraker:reconnected", down)
+        # (answered: the printer said something back, if only "no such
+        # method". A connection that opens and drops before any answer
+        # isn't the printer being back: the time unreachable runs on, so a
+        # printer that keeps doing that is still reported lost)
+        answered = False
         try:
             cfg = await self.client.call("server.config")
+            answered = True
             names = ((cfg or {}).get("config") or {}).keys()
             self.update_manager.present = any(
                 n == "update_manager" or n.startswith("update_manager ")
@@ -766,12 +773,30 @@ class Shim:
                       or {}).get("server") or ""
             self.spoolman.spoolman_url = self.absolute(str(server)) \
                 if server else ""
+        except RpcError as e:
+            # (an error Moonraker sent is an answer; the connection gone
+            # while waiting isn't)
+            answered = not isinstance(e, NotConnected)
+            self.spoolman.spoolman_url = ""
         except Exception:
             self.spoolman.spoolman_url = ""
+        failed: Optional[BaseException] = None
+        info: Dict[str, Any] = {}
         try:
             info = await self.client.call("printer.info")
-        except RpcError:
-            info = {}
+            answered = True
+        except RpcError as e:
+            answered = answered or not isinstance(e, NotConnected)
+        except Exception as e:
+            # (Klipper not answering: Moonraker did, above. Said back
+            # before this goes on as it did)
+            failed = e
+        # Back after a time unreachable: Connection lost / restored decides
+        if self._lost_at is not None and answered:
+            down, self._lost_at = time.time() - self._lost_at, None
+            await self.emit("pushraker:reconnected", down)
+        if failed is not None:
+            raise failed
         if info.get("state") == "ready":
             await self._on_ready(reconnect=True)
         else:
@@ -868,7 +893,13 @@ class Shim:
         ps = status.get("print_stats") or {}
         new_file = str(ps.get("filename") or "") if "filename" in ps \
             else None
-        if new_file and new_file != self._filename:
+        # (the same file printed again, sliced again under the same name
+        # or not: the name doesn't change then, only the state)
+        again = ps.get("state") == "printing" and \
+            self._state not in ("printing", "paused") and not new_file
+        if again:
+            new_file = self._filename or None
+        if new_file and (again or new_file != self._filename):
             # A new print job: its metadata and thumbnails before the
             # component sees it (its Print started uses them), the file
             # itself in the background

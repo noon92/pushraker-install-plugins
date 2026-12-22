@@ -57,6 +57,7 @@ import html
 import http
 import inspect
 import functools
+import math
 import hashlib
 import contextvars
 import json
@@ -77,6 +78,11 @@ from typing import (
 )
 
 import apprise
+
+# Apprise's services loaded as they're used, not all 200 at once (about
+# 20 MB less; before ntfy.py and discord.py below, which register with it)
+from . import applite
+applite.install()
 
 from . import mmu as mmumod
 from . import resources
@@ -148,6 +154,10 @@ NO_PICTURE_SERVICES = ("iframe",)
 PAGE_ENDPOINT = "/server/pushraker/page"
 # The same page at a short address (http://<printer>:7125/pushraker)
 PAGE_SHORT = "/pushraker"
+# The page as read, (its file's time, its bytes): one copy for every
+# printer, kept as UTF-8. As text its few emoji make every character take
+# four bytes (600 KB of page: 2.4 MB, and standalone once per printer)
+_PAGE: Optional[Tuple[int, bytes]] = None
 # The 0.1 name, still answered (a Klipper macro file from 0.1 calls it)
 OLD_REMOTE_METHOD = "push_notification"
 MILESTONES = (25, 50, 75)
@@ -164,7 +174,8 @@ ROW_IDS = (
     "filament_short", "filament_low", "spool_switch", "slot_empty",
     "printer_on", "klipper_restart", "reconnected", "pushraker_error",
     "dryer_done", "dryer_fault", "dryer_lost", "dryer_humid",
-    "updates", "pushraker_update",
+    "updates", "pushraker_update", "pushraker_hardware",
+    "pushraker_diagnostics",
 )
 SPOOLMAN_ROWS = ("filament_short", "filament_low", "spool_switch")
 DATA_QUERY_TIMEOUT = 5.
@@ -208,13 +219,37 @@ SAMPLE_QUEUE = [("Cable_clips_x12_PETG", 0.75, 22.4, 7.32, ["PETG"]),
 # Klipper's toolheads (extruder, extruder1, ...) and the fields pushraker
 # adds to them: the filament loaded, the MMU slot feeding it
 RX_EXTRUDER = re.compile(r"extruder(\d*)")
-EXTRUDER_ADDED = ("filament", "slot")
+# ...and its label, as the printer names the toolhead (Printer.
+# toolhead_labels: "Right nozzle"; else "Toolhead 2")
+EXTRUDER_ADDED = ("filament", "slot", "label")
+# A camera that's RTSP only, with no FFmpeg plugin to read it
+NO_FFMPEG = ("pictures from this camera need the FFmpeg plugin "
+             "(Pushraker › Plugins and harnesses)")
+class _Request:
+    """A request to one of this component's own endpoints, made by
+    Pushraker itself (Moonraker's WebRequest: its action and args)."""
+
+    def __init__(self, action: str, args: Dict[str, Any]) -> None:
+        self.action, self.args = action, args
+
+    def get_action(self) -> str:
+        return self.action
+
+    def get_args(self) -> Dict[str, Any]:
+        return self.args
+
+
+# The memory FFmpeg needs for one picture, above the printer's floor
+# (bootguard.MIN_FREE_MB): 23 MB measured on a Snapmaker U1 for a 1080p
+# H.264 frame (plugins/ffmpeg), with room to spare
+FFMPEG_MB = 32
 # extruders.<list>: every toolhead's value, as a list. Klipper's fields...
 EXTRUDERS_KLIPPER = {"temperatures": "temperature", "targets": "target",
                      "powers": "power",
                      "nozzle_diameters": "nozzle_diameter"}
 # ...and pushraker's (the filament loaded, the slot)
-EXTRUDERS_ADDED = {"filaments": ("filament", "name"),
+EXTRUDERS_ADDED = {"labels": ("label",),
+                   "filaments": ("filament", "name"),
                    "materials": ("filament", "material"),
                    "vendors": ("filament", "vendor"),
                    "colors": ("filament", "color"),
@@ -262,10 +297,12 @@ TITLES = {
     "printer_on": "🟢 {name} is on",
     "reconnected": "🔗 {name} reachable again",
     "reconnected_lost": "🔗 {name} unreachable",
-    "pushraker_error": "⚠️ {name} Pushraker error",
+    "pushraker_error": "⚠️ Pushraker error",
     "klipper_restart": "🔄 {name} firmware restarted",
     "updates": "⬆️ {name} software updates",
     "pushraker_update": "⬆️ {what} {version} available",
+    "pushraker_hardware": "🧩 {name} new supported hardware detected",
+    "pushraker_diagnostics": "📦 Pushraker diagnostics ready",
     "bed_cooled": "🛏️ {name} bed cooled to {limit} °C",
     "filament_loaded": "🧵 {name} filament loaded",
     "mmu_change_started": "🔀 {name} filament change {frm} → {to}",
@@ -405,6 +442,18 @@ API_PICTURE_MAX = 10 * 1024 * 1024
 # pixels to take hundreds of MB of the printer's memory
 PICTURE_PIXELS = 20 * 1000 * 1000
 
+# Connection lost: at most one this often (minutes) unless the
+# notification has its own "at most one every N minutes"
+LOST_EVERY_MINUTES = 60
+
+
+def _plugin_id(mod: Any) -> str:
+    """A plugin module's id ("bmcu" for pushraker_ext_bmcu)."""
+    name = str(getattr(mod, "__name__", "")).rsplit(".", 1)[-1]
+    return name[len("pushraker_ext_"):] if \
+        name.startswith("pushraker_ext_") else name
+
+
 
 class _TooLarge(Exception):
     pass
@@ -459,7 +508,13 @@ CARD_ROW_STATE = {"complete": "complete", "cancelled": "cancelled",
                   "paused": "paused", "file_pause": "paused"}
 # Notifications that aren't about the printer's state get no status card
 # (software updates: the last print's state and temperatures don't belong)
-NO_CARD_ROWS = frozenset({"updates", "pushraker_error", "pushraker_update"})
+# Event values in minutes kept for templates written before their
+# durations (seconds) replaced them: event.down_minutes (event.down),
+# event.ended_minutes (event.ended_ago), a dryer's event.minutes
+# (event.left), event.chamber.stalled_minutes (event.chamber.stalled)
+OLD_MINUTES = ("down_minutes", "ended_minutes", "minutes")
+NO_CARD_ROWS = frozenset({"updates", "pushraker_error", "pushraker_update",
+                          "pushraker_hardware", "pushraker_diagnostics"})
 # pushraker's own errors (the pushraker errors notification): the same
 # error (where, why) is reported at most once in ERROR_EVERY, with how
 # many times it happened since. Shared by every printer of a standalone
@@ -508,6 +563,12 @@ class ErrorLog(logging.Handler):
         if cls.installed is None:
             cls.installed = cls()
             logging.getLogger().addHandler(cls.installed)
+        # (the loop, from the start: an error first logged from a thread
+        # had none to be reported on, and was dropped)
+        try:
+            cls.installed.loop = asyncio.get_running_loop()
+        except RuntimeError:
+            pass
         cls.installed.components.append(comp)
 
     @classmethod
@@ -704,8 +765,11 @@ def uptime_text(seconds: float) -> str:
 
 
 def cam_shown(url: str) -> str:
-    """A camera's address for the log: without its query (a token)."""
+    """A camera's address for the log: without its query (a token) or
+    its user name and password (rtsp://user:pass@host)."""
     u = str(url or "")
+    # (up to the last @ before the query: a password may hold @, / or #)
+    u = re.sub(r"^([a-zA-Z][\w+.-]*://)[^?\s]*@", r"\1…@", u)
     return u.split("?", 1)[0] + ("?…" if "?" in u else "")
 
 
@@ -855,7 +919,19 @@ def fault_key(ex: Dict[str, Any]) -> FaultKey:
     return (ex.get("id"), ex.get("index"), ex.get("code"))
 
 
-TEMPLATE_TIMEOUT = 2.       # seconds a template may take to render
+# Seconds by the clock a template's render is waited for. Long: the
+# render stops itself after engine.RENDER_SECONDS of the processor's
+# time, and this is only for one that never gets its turn (a computer
+# too busy to run it). It was 2 seconds: a Raspberry Pi Zero busy
+# anonymizing a download reported its stock templates as too slow
+TEMPLATE_TIMEOUT = 20.
+# Renders have threads of their own: in the shared pool they queued
+# behind slow work (a camera picture waited 10 seconds for, a download,
+# the internet check), each of which could take a render's whole time
+# and more. That is what a Pi Zero's "took longer than 2 seconds" was
+RENDER_POOL = concurrent.futures.ThreadPoolExecutor(
+    max_workers=2, thread_name_prefix="pushraker-render",
+    initializer=lowprio.lower_this_thread)
 
 # CodeMirror for the template editor, installed on request: the build in
 # this version's codemirror/ folder on GitHub (codemirror/build.sh),
@@ -1141,12 +1217,58 @@ def with_camera_error(body: str, path: Any) -> str:
     return f"{body}\n\n{line}"
 
 
+# A value by its name in text from G-code: {{ job.layer }},
+# {{ extruders[0].material }}, {{ printer["heater_bed"].temperature }}
+RX_GCODE_VALUE = re.compile(
+    r"\{\{\s*([A-Za-z_]\w{0,63}(?:\.[A-Za-z_]\w{0,63}|\[\d{1,4}\]"
+    r"|\[\"[\w .:-]{1,64}\"\]|\['[\w .:-]{1,64}'\]){0,8})\s*\}\}")
+GCODE_VALUES = 20       # in one text
+
+
 class AppriseLog(logging.Handler):
     """Apprise's messages per service (debug ones too), to say why a send
     failed. Moonraker's log gets what it got before: Apprise's own logger
     no longer passes records up, and this passes on those at the level it
     logged at (debug lines can hold URLs with tokens)."""
     installed: Optional["AppriseLog"] = None
+    # The send a thread is in the middle of: its own list of messages
+    local = threading.local()
+
+    @classmethod
+    def tag(cls, ap: Any) -> List[str]:
+        """The messages of this Apprise object's next sends, apart from
+        every other destination's. Two destinations of one kind (two
+        ntfy servers) sending at once used to read each other's: one
+        timed out, read the other's "401", and wasn't tried again.
+        Each service's send() is wrapped once, so whichever thread
+        Apprise runs it in knows whose it is. What Apprise logs outside
+        send() is still filed by kind, as before."""
+        msgs: List[str] = []
+        try:
+            services = list(ap)
+        except Exception:
+            return msgs
+        for srv in services:
+            try:
+                srv._pushraker_msgs = msgs
+                if getattr(srv, "_pushraker_tagged", False):
+                    continue
+                srv.send = cls._tagged(srv, srv.send)
+                srv._pushraker_tagged = True
+            except Exception:
+                pass
+        return msgs
+
+    @classmethod
+    def _tagged(cls, srv: Any, send: Callable[..., Any]
+                ) -> Callable[..., Any]:
+        def run(*args: Any, **kwargs: Any) -> Any:
+            cls.local.msgs = getattr(srv, "_pushraker_msgs", None)
+            try:
+                return send(*args, **kwargs)
+            finally:
+                cls.local.msgs = None
+        return run
 
     def __init__(self, level: int) -> None:
         super().__init__(logging.DEBUG)
@@ -1169,6 +1291,14 @@ class AppriseLog(logging.Handler):
     def emit(self, record: logging.LogRecord) -> None:
         if record.levelno >= self.forward_level:
             logging.getLogger().handle(record)
+        mine = getattr(self.local, "msgs", None)
+        if mine is not None:
+            try:
+                mine.append(record.getMessage()[:500])
+                del mine[:-20]
+            except Exception:
+                pass
+            return
         path = (record.pathname or "").replace("\\", "/")
         # Lowercase: Apprise before 1.7 names its plugins NotifyNtfy.py,
         # NotifyEmail.py...; newer ones ntfy.py, email/...
@@ -1184,8 +1314,15 @@ class AppriseLog(logging.Handler):
                     pass
                 return
 
-    def take(self, channel: str) -> List[str]:
-        return self.messages.pop(channel, [])
+    def take(self, channel: str, mine: Optional[List[str]] = None
+             ) -> List[str]:
+        """The messages since the last take: this send's own (see tag)
+        when it has any, else the kind's."""
+        rest = self.messages.pop(channel, [])
+        if mine:
+            rest = list(mine)
+            del mine[:]
+        return rest
 
 
 PRIORITY_NAMES = ("min", "low", "default", "high", "max")
@@ -1380,6 +1517,12 @@ class PushNotifications:
         self._diag_percent = 0
         self._diag_stage = "gathering"
         self._diag_running = False
+        self._diag_cancel = False
+        # The finished download (path, name, size, made) and its timer;
+        # why the last one failed
+        self._diag_file: Optional[Dict[str, Any]] = None
+        self._diag_timer: Any = None
+        self._diag_error = ""
         # Standalone: this printer's page on the machine pushraker runs on,
         # for the sidebar link (set by the host; "" until the pushraker
         # address is set)
@@ -1509,19 +1652,25 @@ class PushNotifications:
         (a package upgrade without a Moonraker restart)."""
         path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                             "web", "index.html")
+        global _PAGE
         try:
             stamp = os.stat(path).st_mtime_ns
-            if self._page is None or self._page[0] != stamp:
+            if _PAGE is None or _PAGE[0] != stamp:
                 with open(path, encoding="utf-8") as f:
-                    self._page = (stamp, extensions.docs_links(f.read()))
+                    _PAGE = (stamp, extensions.docs_links(
+                        f.read()).encode("utf-8"))
         except OSError as e:
             raise self.server.error(f"settings page unavailable: {e}", 500)
-        return self._page[1]
+        return _PAGE[1].decode("utf-8")
 
     async def close(self) -> None:
         """Moonraker shutting down or restarting (it reuses the process):
         stop the settings watcher and whatever else is in flight. Stopping
         on purpose isn't a failed start (bootguard.py)."""
+        # Closed: never another notification (standalone: a printer
+        # removed, or Reset; its connection closing after this reads as
+        # lost, which would send Connection lost 10 minutes on)
+        self._closed = True
         if self._guard is not None:
             self._guard.stopped()
         ErrorLog.remove(self)
@@ -1547,6 +1696,12 @@ class PushNotifications:
         start reading the printer over its API (load_component)."""
         if self._on_printer and getattr(self.server, "host", None):
             self.server.client.start()
+        if self._on_printer:
+            # (debug logging: the memory in use every 30 s)
+            debuglog.start_memory_log("Moonraker, Pushraker in it")
+            # A diagnostics download from before a restart: kept for the
+            # rest of its 24 hours (older ones deleted)
+            self._diag_find()
         if self._guard is not None:
             self._spawn(self._steady())
         if self._on_printer:
@@ -1673,7 +1828,10 @@ class PushNotifications:
         self.tz: Optional[datetime.tzinfo] = None
         # A time zone a template set ({% set timezone = ... %}), for the
         # render running in this thread
-        self._tz_here = threading.local()
+        # (made once: a render running while the settings are applied
+        # again keeps its own)
+        if not isinstance(getattr(self, "_tz_here", None), threading.local):
+            self._tz_here = threading.local()
         tz_name = get("timezone", "")
         if tz_name:
             try:
@@ -1851,7 +2009,6 @@ class PushNotifications:
         self._faults_pending: Set[FaultKey] = set()
         self._last_fault_send = 0.
         self._ready_once = False
-        self._page: Optional[Tuple[int, str]] = None
         self._hostname = ""          # Klipper's (printer.info)
         # The files' own metadata (pushraker.gmeta), per file version
         self._gmeta_cache: Dict[Tuple[str, int, int], Dict[str, Any]] = {}
@@ -1927,6 +2084,7 @@ class PushNotifications:
         self._exist_seen: Optional[List[bool]] = None
         self._exist_names: Dict[int, str] = {}
         self._exist_gen = 0
+        self._exist_gens: Dict[int, int] = {}
         # The Snapmaker U1's feeders (filament_feed left/right): each
         # toolhead's channel_state; loading and unloading from the screen
         # end in load_finish / unload_finish while filament_exist stays
@@ -2010,9 +2168,13 @@ class PushNotifications:
                     # page, or a snapshot address that gave none at Klippy
                     # ready): not offered, unless already chosen (its
                     # notifications then say why there's no picture)
+                    # (an RTSP stream counts whatever its service says:
+                    # Mainsail has no RTSP service to pick)
+                    rtsp_url = str(getattr(cam, "stream_url", "") or "") \
+                        .lower().startswith(("rtsp://", "rtsps://"))
                     if str(name) not in chosen and (
-                            str(getattr(cam, "service", "") or "").lower()
-                            in NO_PICTURE_SERVICES
+                            (str(getattr(cam, "service", "") or "").lower()
+                             in NO_PICTURE_SERVICES and not rtsp_url)
                             or str(name) in getattr(self, "_bad_webcams",
                                                     ())):
                         continue
@@ -2031,12 +2193,20 @@ class PushNotifications:
                                 snap = f"http://{discover.netloc(self._host)}/" + snap.lstrip("/")
                         snap = await self.eventloop.run_in_thread(
                             discover.local_url, snap, self._host)
+                    rtsp = stream.lower().startswith(("rtsp://", "rtsps://"))
                     if not snap and stream:
                         # No snapshot address: a frame from the stream (an
-                        # MJPEG stream; RTSP, HLS and WebRTC say they can't)
+                        # MJPEG stream; RTSP through the FFmpeg plugin;
+                        # HLS and WebRTC say they can't)
                         snap = stream if "://" in stream else \
                             f"http://{discover.netloc(self._host)}/" + stream.lstrip("/")
                     cams[str(name)] = {"snapshot": snap, "stream": stream}
+                    if rtsp and snap != stream:
+                        # Its RTSP stream too, as a source of its own (the
+                        # FFmpeg plugin reads it): chosen where preferred
+                        cams[f"{name} (RTSP)"] = {"snapshot": stream,
+                                                  "stream": stream,
+                                                  "also": "rtsp"}
         except Exception as e:
             logging.warning("[pushraker] webcams: %s", e)
         # The printer's own, then camera servers Moonraker doesn't know
@@ -2070,6 +2240,7 @@ class PushNotifications:
                                                 None) or []),
                           bridge_url=self._bridge_url(),
                           mmu_ui=list(self._mmu_ui_found),
+                          printer_host=self._probe_host() or "",
                           rows_missing=self.printer.missing_rows()
                           | self._missing_services(),
                           ntfy_token=ntfy is None or ntfy.apprise_has_token(),
@@ -2245,7 +2416,8 @@ class PushNotifications:
                 url = f"http://{h}{f':{port}' if port else ''}{path}"
                 if await self.eventloop.run_in_thread(
                         self._answers, url, str(place.get("name") or "")):
-                    found.append(dict(place))
+                    # (which plugin's: its Settings can change the link)
+                    found.append(dict(place, plugin=_plugin_id(mod)))
                     break
         return found
 
@@ -2325,6 +2497,92 @@ class PushNotifications:
         else:
             await self.take_universal(u)
         return {"ok": True}
+
+    def plugin_links(self) -> Dict[str, Dict[str, str]]:
+        """Each plugin's web page on this printer that has one (its
+        Settings: the default, and what was typed in place of it). Every
+        plugin on this printer that has a web page (MMU_UI) is listed,
+        answering or not: where it answered, that place is the default;
+        else its first place."""
+        out = {}
+        found = {str(ui.get("plugin") or ""): ui for ui in self._mmu_ui_found}
+        for mod in getattr(self.printer, "mmu_mods", []) or []:
+            ui = getattr(mod, "MMU_UI", None)
+            places = ui if isinstance(ui, (list, tuple)) else \
+                [ui] if isinstance(ui, dict) else []
+            pid = _plugin_id(mod)
+            if not pid or not places or pid in out:
+                continue
+            place = found.get(pid) or dict(places[0], plugin=pid)
+            got = cfgmod.plugin_link(self.settings or {}, self.env, pid,
+                                     [place])
+            if got:
+                out[pid] = got
+        return out
+
+    async def set_plugin_link(self, ext_id: str, url: str) -> None:
+        """A plugin's Settings: this printer's link to its web page typed
+        ("" back to the default). Saved and used at once."""
+        links = dict((self.settings or {}).get("plugin_links") or {})
+        if (url or "").strip():
+            links[str(ext_id)] = url.strip()
+        else:
+            links.pop(str(ext_id), None)
+        # (saved as any settings save is)
+        await self._save({"plugin_links": links})
+
+    async def _retry_lookups(self) -> None:
+        """Destinations whose Telegram chat or Discord user couldn't be
+        looked up: tried again; one found is saved, unmarked and sent to
+        from then on (the rest stay marked)."""
+        if getattr(self, "_lookups_busy", False) or self.store is None:
+            return
+        self._lookups_busy = True
+        try:
+            s = json.loads(json.dumps(self.settings))
+            if self.store.shared is not None:
+                s["destinations"] = self.store.shared.load()
+            was = {d["id"]: d.get("lookup_failed")
+                   for d in s.get("destinations") or []}
+            await self.eventloop.run_in_thread(cfgmod.dest_lookups, s)
+            if all(d.get("lookup_failed") == was.get(d["id"])
+                   for d in s.get("destinations") or []):
+                return
+            # Only what the lookup found, into the settings as they are
+            # NOW: a Save & Apply made while it waited (up to 15 s) stays
+            # (it was overwritten before, 21 Dec review)
+            found = {d["id"]: d for d in s.get("destinations") or []
+                     if d.get("lookup_failed") != was.get(d["id"])}
+            now = json.loads(json.dumps(self.settings))
+            if self.store.shared is not None:
+                now["destinations"] = self.store.shared.load()
+            changed = False
+            for d in now.get("destinations") or []:
+                f = found.get(d.get("id"))
+                # (the same destination, not since changed by the user)
+                if f is None or d.get("type") != f.get("type") or \
+                        d.get("lookup_failed") != was.get(d["id"]):
+                    continue
+                for k in ("lookup_failed", "telegram_chat", "discord_user"):
+                    if k in f:
+                        d[k] = f[k]
+                for k in ("problem", "problem_field"):
+                    if k in f:
+                        d[k] = f[k]
+                    else:
+                        d.pop(k, None)
+                changed = True
+            if not changed:
+                return
+            opts = cfgmod.render_options(now, self.env)
+            self.store.save(now)
+            self.settings = self._own_camera(now)
+            self._apply_options(opts)
+        except Exception as e:
+            logging.info("[pushraker] looking up a destination again: %s",
+                         e)
+        finally:
+            self._lookups_busy = False
 
     async def take_universal(self, src: Dict[str, Any]) -> None:
         """Pushraker's own notifications' settings (standalone: the
@@ -2583,7 +2841,9 @@ class PushNotifications:
                 await self._reload("file changed")
             else:
                 self.env = await self._env()
-                self.settings = self._own_camera(self._universal_in(self.store.load()))
+                # (each destination's problem marked: not sent to)
+                self.settings = cfgmod.mark_problems(self._own_camera(
+                    self._universal_in(self.store.load())), self.env)
         else:
             self.env = await self._env()
 
@@ -2772,6 +3032,10 @@ class PushNotifications:
                                         self.store.unavailable)
                 out2, _, keys = cfgmod.reset(
                     json.loads(json.dumps(s)), fresh, args.get("sections"))
+                if "destinations" in keys and not out2.get("destinations"):
+                    # Nothing left to send to: notifications off (on would
+                    # refuse to save)
+                    out2["enabled"] = False
                 if "templates" in keys:
                     # Saving merges templates into what's stored: each
                     # edited one named, to go back to its default
@@ -2854,7 +3118,15 @@ class PushNotifications:
         action = str(web_request.get_args().get("action") or "")
         try:
             if action == "add":
-                return await macros.install(client, objs, own_only=own)
+                out = await macros.install(client, objs, own_only=own)
+                # In effect at once: Klipper restarted unless it prints
+                # (restart false: the caller restarts later, action
+                # restart)
+                if web_request.get_args().get("restart", True):
+                    out["restarted"] = await macros.restart_if_idle(client)
+                return out
+            if action == "restart":
+                return {"restarted": await macros.restart_if_idle(client)}
             if action == "remove":
                 return await macros.remove(client, objs, own_only=own)
         except RuntimeError as e:
@@ -3039,19 +3311,100 @@ class PushNotifications:
             raise self.server.error("Invalid request", 400)
         return await state()
 
+    async def screen_follow(self, why: str, log: List[str]) -> None:
+        """The HelixScreen plugin's part on this printer's touchscreen,
+        once added there (the plugin's Settings), follows the plugin:
+        updated with it ("update": a new version, or another version
+        chosen), removed with it ("remove"). Said in `log`; a failure is
+        said, never raised."""
+        try:
+            st = await self._ep_screen(_Request("GET", {}))
+            act = ""
+            if why == "update" and st.get("added") \
+                    and not st.get("current"):
+                act, said = "add", "HelixScreen plugin updated"
+            elif why == "remove" and st.get("added"):
+                act, said = "remove", "removed from HelixScreen"
+            if act:
+                await self._ep_screen(_Request("POST", {"action": act}))
+                log.append(f"{self.name}: {said}")
+        except Exception as e:
+            log.append(f"!! {self.name}: HelixScreen: "
+                       f"{getattr(e, 'message', None) or e}")
+
+    # Download diagnostics (21 Dec): built on disk, a piece at a time, in
+    # the background; the finished file is kept DIAG_KEEP for its link
+    # (Pushraker › About, and the Diagnostics ready notification), then
+    # deleted. On a printer it's in Moonraker's logs folder (Moonraker
+    # serves it there); one at a time, a new one replacing the last
+    DIAG_KEEP = 24 * 3600
+    DIAG_PREFIX = "pushraker-diagnostics-"
+    # Free disk needed before starting, on a printer (its logs, photos
+    # and last file, with room to spare)
+    DIAG_DISK_MB = 100
+
     async def _ep_diagnostics(self, web_request: Any) -> Dict[str, Any]:
         """Pushraker › About › Download diagnostics: logs, configuration,
         Klipper's state, the last printed file and an API check, scrubbed,
-        in one .zip (the Moonraker connector's diagnostics.py), for the
-        page to download. Never sent anywhere by pushraker."""
-        if web_request.get_args().get("action") == "progress":
+        in one .zip (the Moonraker connector's diagnostics.py). Never sent
+        anywhere by pushraker.
+
+        action: progress (how far along), cancel, start (in the background:
+        the file and a Diagnostics ready notification when it's done),
+        file (the finished file: name, size, url, until), delete (it, now).
+        No action (an older page or caller): built, then given back as
+        base64 in the answer (only: pushraker; bundled: standalone's)."""
+        args = web_request.get_args()
+        action = args.get("action")
+        if action == "progress":
             # How far along a download in progress is (the page's bar)
             return {"percent": self._diag_percent,
-                    "stage": self._diag_stage}
-        if web_request.get_args().get("action") == "cancel":
+                    "stage": self._diag_stage,
+                    "running": bool(self._diag_running)}
+        if action == "cancel":
             # Cancel, by the bar: the gathering stops at its next step
             self._diag_cancel = bool(self._diag_running)
             return {"cancelled": self._diag_cancel}
+        if action == "file":
+            return {"file": self._diag_info()}
+        if action == "delete":
+            self._diag_drop()
+            return {"file": None}
+        only = "pushraker" if args.get("only") == "pushraker" else ""
+        if action == "start":
+            if not self._on_printer:
+                raise self.server.error("Standalone: Pushraker's own "
+                                        "download (/api/diagnostics)", 400)
+            self._diag_ready_check()
+            # A new one replaces the last: its file goes as this one starts
+            self._diag_drop()
+            self._diag_error = ""
+            # (said now, not when the task first runs: a second press in
+            # the same moment started a second one, which failed and
+            # deleted the first one's file)
+            if getattr(self, "_diag_pending", False):
+                raise self.server.error("Diagnostics are already being "
+                                        "gathered", 409)
+            self._diag_pending = True
+            self._spawn(self._diag_background(only))
+            return {"started": True}
+        # An older caller: built on disk, then read back once
+        tmp = tempfile.mkdtemp(prefix="pushraker-diag-")
+        try:
+            dest = os.path.join(tmp, "out.zip")
+            name = await self.diag_to_file(dest, only,
+                                           bool(args.get("bundled")))
+            data = await lowprio.run(lambda: open(dest, "rb").read())
+            encoded = await lowprio.run(
+                lambda: base64.b64encode(data).decode("ascii"))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        self._trim_later()
+        return {"name": name, "size": len(data), "data": encoded}
+
+    def _diag_ready_check(self) -> None:
+        """Before a download: not while printing, not two at once, not
+        short of memory or (on a printer) of disk. Refused with why."""
         if self._on_printer and self._ps_state() in ("printing", "paused"):
             # Inside Moonraker, on the printer's own small computer: never
             # while a print could be hurt by the load
@@ -3059,20 +3412,32 @@ class PushNotifications:
                                     "diagnostics when the print is done",
                                     409)
         if self._diag_running:
-            # One at a time (a second press, the page trying again): two
-            # at once would take twice the memory
+            # One at a time (a second press, the page trying again)
             raise self.server.error("Diagnostics are already being "
                                     "gathered", 409)
-        budget = None
         if self._on_printer:
-            # Never when the printer is short of memory, and stopped if
-            # it grows too much while it runs (bootguard.py)
             free = bootguard.free_mb()
             if 0 <= free < bootguard.MIN_FREE_MB:
                 raise self.server.error(
                     f"Not now: the printer has only {free} MB of memory "
                     "free", 409)
-            budget = bootguard.Budget()
+            try:
+                disk = shutil.disk_usage(self._logs_dir).free // (1 << 20)
+            except OSError:
+                disk = -1
+            if 0 <= disk < self.DIAG_DISK_MB:
+                raise self.server.error(
+                    f"Not now: the printer has only {disk} MB of disk "
+                    f"free (diagnostics need {self.DIAG_DISK_MB})", 409)
+
+    async def diag_to_file(self, dest: str, only: str = "",
+                           bundled: bool = False) -> str:
+        """This printer's diagnostics (only="pushraker": Pushraker's alone)
+        written to `dest` a piece at a time; its file name back. bundled:
+        part of standalone's download of every printer (its own log and
+        memory report added once there, not here)."""
+        self._diag_ready_check()
+        budget = bootguard.Budget() if self._on_printer else None
         client = getattr(self.server, "client", None)
         # The connector this printer is reached through (Bambu Lab's has
         # its own diagnostics)
@@ -3098,34 +3463,6 @@ class PushNotifications:
                 sorted(self.printer.missing_rows()),
             "settings": cfgmod.backup(s, __version__, "")["settings"]
             if s else None}
-        if web_request.get_args().get("only") == "pushraker":
-            # Pushraker only: its summary, its own log lines and the
-            # notification history; nothing of the printer's
-            self._diag_running = True
-            self._diag_cancel = False
-            try:
-                name, data = await self._diag_own(client, extra)
-                if self._diag_cancel:
-                    raise RuntimeError("Cancelled")
-                self._diag_room(budget)
-                data = await lowprio.run(self._add_history, data)
-                self._diag_room(budget)
-                if not self._on_printer:
-                    from .standalone import hostlog
-                    data = await self.eventloop.run_in_thread(
-                        hostlog.add_to, data)
-                encoded = await lowprio.run(
-                    lambda: base64.b64encode(data).decode("ascii"))
-            except Exception as e:
-                # Cancel is the user's own doing: not an error to report
-                if self._diag_cancel:
-                    logging.info("[pushraker] diagnostics cancelled")
-                else:
-                    logging.exception("[pushraker] diagnostics")
-                raise self.server.error(f"Diagnostics failed: {e}", 500)
-            finally:
-                self._diag_running = False
-            return {"name": name, "size": len(data), "data": encoded}
         self._diag_percent = 0
         self._diag_stage = "gathering"
         self._diag_cancel = False
@@ -3143,11 +3480,51 @@ class PushNotifications:
                 raise bootguard.TooHeavy("stopped: a print started")
         self._diag_running = True
         try:
-            # Its heavy work (scrubbing, zipping) at the lowest priority,
-            # never on Moonraker's own loop
-            name, data = await diag.collect(
-                client, extra, __version__, self.name, lowprio.run,
-                progress)
+            if not bundled:
+                # What the memory is used for (standalone's download of
+                # every printer has one for the whole install instead)
+                from . import memstat
+                try:
+                    extra["memory"] = await lowprio.run(
+                        memstat.census, {self.name: self}, 40,
+                        asyncio.all_tasks())
+                except Exception as e:
+                    extra["memory"] = {"error": str(e)}
+            if only == "pushraker":
+                name = await self._diag_own(client, extra, dest)
+            else:
+                # Its heavy work (scrubbing, zipping) at the lowest
+                # priority, never on Moonraker's own loop; on disk
+                import inspect
+                if "out_path" in inspect.signature(diag.collect).parameters:
+                    name, _ = await diag.collect(
+                        client, extra, __version__, self.name, lowprio.run,
+                        progress, out_path=dest)
+                else:
+                    # An older connector (its bytes): written to the file
+                    name, data = await diag.collect(
+                        client, extra, __version__, self.name, lowprio.run,
+                        progress)
+
+                    def write(data: bytes = data) -> None:
+                        with open(dest, "wb") as f:
+                            f.write(data)
+                    await lowprio.run(write)
+                    del data
+            if self._diag_cancel:
+                raise RuntimeError("Cancelled")
+            # This printer's notification history, with its photos
+            self._diag_room(budget)
+            await lowprio.run(self._add_history, dest)
+            if not self._on_printer and not bundled:
+                # Standalone, this printer alone: its own log too (in a
+                # download of several printers, it's added once, at the
+                # end; on a printer, pushraker's lines are in Moonraker's)
+                from .standalone import hostlog
+                await lowprio.run(hostlog.add_to_file, dest)
+        except bootguard.TooHeavy as e:
+            logging.error("[pushraker] diagnostics: %s", e)
+            raise self.server.error(f"Diagnostics failed: {e}", 500)
         except Exception as e:
             # Cancel is the user's own doing: not an error to report
             if self._diag_cancel:
@@ -3157,90 +3534,304 @@ class PushNotifications:
             raise self.server.error(f"Diagnostics failed: {e}", 500)
         finally:
             self._diag_running = False
-        # This printer's notification history, with its photos (up to
-        # 20 MB more, then held twice over to send: only with room)
+        return name
+
+    async def _diag_background(self, only: str = "") -> None:
+        """Download diagnostics, on a printer, in the background: the file
+        in Moonraker's logs folder (replacing the last one), its link in
+        a Diagnostics ready notification. The page needn't stay open."""
+        folder = self._logs_dir
+        part = os.path.join(folder, self.DIAG_PREFIX + "in-progress.part")
+        self._diag_pending = False
         try:
-            self._diag_room(budget)
-            data = await lowprio.run(self._add_history, data)
-            self._diag_room(budget)
-        except bootguard.TooHeavy as e:
-            logging.error("[pushraker] diagnostics: %s", e)
-            raise self.server.error(f"Diagnostics failed: {e}", 500)
-        if not self._on_printer and not web_request.get_args().get(
-                "bundled"):
-            # Standalone, this printer alone: its own log too (in a
-            # download of several printers, it's added once, at the end;
-            # on a printer, pushraker's lines are in Moonraker's log)
-            from .standalone import hostlog
-            data = await self.eventloop.run_in_thread(hostlog.add_to, data)
-        encoded = await lowprio.run(
-            lambda: base64.b64encode(data).decode("ascii"))
-        return {"name": name, "size": len(data), "data": encoded}
+            name = await self.diag_to_file(part, only)
+        except Exception as e:
+            # Cancelled is the user's own doing: nothing to report
+            self._diag_error = "" if self._diag_cancel else str(
+                getattr(e, "message", "") or e)
+            try:
+                os.remove(part)
+            except OSError:
+                pass
+            return
+        self._diag_error = ""
+        if self._diag_cancel:
+            # Cancelled in the last stretch (history, photos): no file,
+            # no notification
+            try:
+                os.remove(part)
+            except OSError:
+                pass
+            return
+        self._diag_drop()
+        final = os.path.join(folder, os.path.basename(name))
+        try:
+            os.replace(part, final)
+        except OSError as e:
+            self._diag_error = f"Diagnostics failed: {e}"
+            return
+        self._diag_adopt(final)
+        self._trim_later()
+        await self.diagnostics_ready(self._diag_info())
+
+    def _diag_url(self, name: str) -> str:
+        """Where the finished file downloads from, as a phone reaches it:
+        Moonraker's logs folder, at the printer's UI address (the remote
+        access address when set), else its address on the network."""
+        import urllib.parse as up
+        base = ""
+        pu = (self.settings or {}).get("printer_url") or ""
+        if pu and not cfgmod.is_app_url(pu):
+            p = up.urlsplit(pu)
+            if p.scheme and p.netloc:
+                base = f"{p.scheme}://{p.netloc}"
+        if not base:
+            host = self._probe_host()
+            port = self._web_port()
+            base = f"http://{host}" + (f":{port}" if port else "") \
+                if host else ""
+        return base + "/server/files/logs/" + up.quote(name) if base else ""
+
+    def _diag_adopt(self, path: str) -> None:
+        """This file is the finished download: kept until DIAG_KEEP after
+        it was made, then deleted."""
+        try:
+            made = os.path.getmtime(path)
+            size = os.path.getsize(path)
+        except OSError:
+            return
+        self._diag_file = {"path": path, "name": os.path.basename(path),
+                           "size": size, "made": made}
+        left = made + self.DIAG_KEEP - time.time()
+        if self._diag_timer is not None:
+            self._diag_timer.cancel()
+            self._diag_timer = None
+        if left <= 0:
+            self._diag_drop()
+            return
+        try:
+            self._diag_timer = asyncio.get_running_loop().call_later(
+                left, self._diag_drop)
+        except RuntimeError:
+            pass
+
+    def _diag_info(self) -> Optional[Dict[str, Any]]:
+        """The finished download, for the page and the notification:
+        name, size (bytes), url, until (when it's deleted, Unix time);
+        error: why the last one failed. None when there's none."""
+        f = self._diag_file
+        if f and not os.path.isfile(f["path"]):
+            self._diag_file = f = None
+        err = {"error": self._diag_error} if self._diag_error else {}
+        if not f:
+            return err or None
+        # (a run that failed since: said, the earlier file still offered)
+        return dict({"name": f["name"], "size": f["size"],
+                     "url": self._diag_url(f["name"]),
+                     "path": "/server/files/logs/" + f["name"],
+                     "until": f["made"] + self.DIAG_KEEP}, **err)
+
+    def _diag_drop(self) -> None:
+        """The finished download deleted (Delete, its 24 hours up, or a
+        new one replacing it)."""
+        if self._diag_timer is not None:
+            self._diag_timer.cancel()
+            self._diag_timer = None
+        f, self._diag_file = self._diag_file, None
+        if f:
+            try:
+                os.remove(f["path"])
+            except OSError:
+                pass
+
+    def _diag_find(self) -> None:
+        """At start, on a printer: a download left from before Moonraker
+        restarted kept for the rest of its 24 hours; older ones, and one
+        cut short, deleted."""
+        if not self._on_printer:
+            return
+        try:
+            names = [n for n in os.listdir(self._logs_dir)
+                     if n.startswith(self.DIAG_PREFIX)]
+        except OSError:
+            return
+        done = sorted((n for n in names if n.endswith(".zip")),
+                      key=lambda n: os.path.getmtime(
+                          os.path.join(self._logs_dir, n)))
+        for n in names:
+            if n.endswith(".part") or (done and n != done[-1]):
+                try:
+                    os.remove(os.path.join(self._logs_dir, n))
+                except OSError:
+                    pass
+        if done:
+            self._diag_adopt(os.path.join(self._logs_dir, done[-1]))
+
+    async def diagnostics_ready(self, info: Optional[Dict[str, Any]],
+                                url: str = "") -> bool:
+        """The Diagnostics ready notification: the file's name, size and
+        link, and how long it's kept. True when it went out."""
+        if not info or not info.get("name") or \
+                "pushraker_diagnostics" not in self.rows:
+            return False
+        url = url or str(info.get("url") or "")
+        size_mb = round(int(info.get("size") or 0) / 1048576, 1)
+        event = {"file": info["name"], "size_mb": size_mb, "url": url,
+                 "kept": tp.Duration(self.DIAG_KEEP)}
+        return await self._send(
+            "pushraker_diagnostics", self._title("pushraker_diagnostics"),
+            self._lines(f"{info['name']} ({size_mb:g} MB) is ready.",
+                        f"Download: {url}" if url else
+                        "Download it from Pushraker › About.",
+                        "Kept 24 hours."),
+            event=event)
+
+    def _trim_later(self) -> None:
+        """On a printer, half a minute after diagnostics were sent: the
+        memory they took back to the system (resources.trim), at the
+        lowest priority, and not while printing. Standalone trims after
+        its own download (host.h_diagnostics)."""
+        if not self._on_printer:
+            return
+
+        def go() -> None:
+            if self._ps_state() in ("printing", "paused"):
+                return
+            from . import resources
+            asyncio.ensure_future(lowprio.run(resources.trim))
+        try:
+            asyncio.get_running_loop().call_later(30, go)
+        except RuntimeError:
+            pass
 
     # Pushraker only, on a printer: this much of Moonraker's log is read
     # for Pushraker's lines
     DIAG_OWN_LOG = 8 * 1024 * 1024
 
-    async def _diag_own(self, client: Any,
-                        extra: Dict[str, Any]) -> Tuple[str, bytes]:
-        """(file name, the .zip) of Pushraker alone: pushraker.json and,
-        on a printer, Pushraker's lines of Moonraker's log (standalone's
-        own log is added by the caller). Scrubbed as the rest is."""
-        import io
+    async def _diag_own(self, client: Any, extra: Dict[str, Any],
+                        dest: str) -> str:
+        """Pushraker alone, written to `dest`: pushraker.json and, on a
+        printer, Pushraker's lines of Moonraker's log (standalone's own
+        log is added by the caller). Scrubbed as the rest is; its file
+        name back."""
         import zipfile
         from . import scrub as scrubmod
         self._diag_percent, self._diag_stage = 5, "gathering"
-        lines = ""
-        if self._on_printer:
-            tmp = tempfile.mkdtemp(prefix="pushraker-diag-")
-            try:
-                dest = os.path.join(tmp, "log")
-                if await client.download(
-                        "/server/files/logs/moonraker.log", dest,
-                        self.DIAG_OWN_LOG, tail=True):
-                    lines = await lowprio.run(self._diag_log_lines, dest)
-            except Exception as e:
-                lines = f"({type(e).__name__}: {e})\n"
-            finally:
-                shutil.rmtree(tmp, ignore_errors=True)
-        self._diag_percent, self._diag_stage = 50, "anonymizing"
+        tmp = tempfile.mkdtemp(prefix="pushraker-diag-")
+        log = ""
+        try:
+            if self._on_printer:
+                try:
+                    log = os.path.join(tmp, "log")
+                    if not await client.download(
+                            "/server/files/logs/moonraker.log", log,
+                            self.DIAG_OWN_LOG, tail=True):
+                        log = ""
+                except Exception as e:
+                    logging.info("[pushraker] diagnostics: Moonraker's "
+                                 "log: %s", e)
+                    log = ""
+            self._diag_percent, self._diag_stage = 50, "anonymizing"
 
-        def build() -> bytes:
-            literals = scrubmod.literals_from(extra)
-            buf = io.BytesIO()
-            with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
-                z.writestr("pushraker.json", scrubmod.scrub_text(
-                    json.dumps(extra, indent=1, default=str), literals))
-                if lines:
-                    z.writestr("logs/moonraker-pushraker-lines.log",
-                               scrubmod.scrub_text(lines, literals))
-                # Debug logging on: the whole recording, a piece at a
-                # time (many MB: never all of it in memory)
-                h = debuglog.handler
-                for name in ((debuglog.NAME, debuglog.NAME + ".1")
-                             if debuglog.debug and h is not None
-                             and self._on_printer else ()):
-                    path = os.path.join(os.path.dirname(h.baseFilename),
-                                        name)
-                    if not os.path.isfile(path):
-                        continue
-                    info = zipfile.ZipInfo("logs/" + name,
-                                           time.localtime()[:6])
-                    info.compress_type = zipfile.ZIP_DEFLATED
-                    with open(path, encoding="utf-8",
-                              errors="replace") as f, \
-                            z.open(info, "w", force_zip64=True) as out:
-                        while True:
-                            piece = f.readlines(1 << 20)
-                            if not piece:
-                                break
-                            out.write(scrubmod.scrub_text(
-                                "".join(piece), literals).encode("utf-8"))
-            return buf.getvalue()
-        data = await lowprio.run(build)
+            def build() -> None:
+                literals = scrubmod.literals_from(extra)
+                with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED,
+                                     compresslevel=1) as z:
+                    z.writestr("pushraker.json", scrubmod.scrub_text(
+                        json.dumps(extra, indent=1, default=str), literals))
+                    # (the bar moves through the log, 50% to 99%)
+                    size = os.path.getsize(log) if log else 0
+
+                    def moved(done: int) -> None:
+                        # (each piece of the log: Cancel and a print
+                        # starting stop this one too)
+                        if self._diag_cancel:
+                            raise RuntimeError("Cancelled")
+                        if self._on_printer and self._ps_state() in (
+                                "printing", "paused"):
+                            raise bootguard.TooHeavy(
+                                "stopped: a print started")
+                        self._diag_percent = 50 + int(
+                            49 * min(done, size) / max(1, size))
+                    if log:
+                        self._diag_log_into(z, log, literals, moved)
+                    # Debug logging on: the whole recording, a piece at a
+                    # time (many MB: never all of it in memory)
+                    h = debuglog.handler
+                    for name in ((debuglog.NAME, debuglog.NAME + ".1")
+                                 if debuglog.debug and h is not None
+                                 and self._on_printer else ()):
+                        path = os.path.join(
+                            os.path.dirname(h.baseFilename), name)
+                        if os.path.isfile(path):
+                            # (the long part: Cancel and a print starting
+                            # stop it here too)
+                            self._diag_stream(z, "logs/" + name, path,
+                                              literals, lambda: moved(size))
+            await lowprio.run(build)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
         self._diag_percent = 100
         stamp = datetime.datetime.now().strftime("%Y-%m-%d-%H%M")
-        return f"pushraker-diagnostics-pushraker-only-{stamp}.zip", data
+        return f"pushraker-diagnostics-pushraker-only-{stamp}.zip"
+
+    @staticmethod
+    def _diag_stream(z: Any, arc: str, path: str,
+                     literals: List[str],
+                     check: Optional[Callable[[], None]] = None) -> None:
+        """A text file into an open .zip as `arc`, scrubbed a piece of
+        whole lines at a time. check(): called before each piece (it
+        raises to stop: Cancel, a print starting)."""
+        import zipfile
+        from . import scrub as scrubmod
+        info = zipfile.ZipInfo(arc, time.localtime()[:6])
+        info.compress_type = zipfile.ZIP_DEFLATED
+        with open(path, encoding="utf-8", errors="replace") as f, \
+                z.open(info, "w", force_zip64=True) as out:
+            while True:
+                piece = f.readlines(1 << 20)
+                if not piece:
+                    break
+                if check is not None:
+                    check()
+                out.write(scrubmod.scrub_text(
+                    "".join(piece), literals).encode("utf-8"))
+
+    @staticmethod
+    def _diag_log_into(z: Any, path: str, literals: List[str],
+                       moved: Optional[Callable[[int], None]] = None
+                       ) -> None:
+        """Pushraker's lines of a Moonraker log into an open .zip
+        (logs/moonraker-pushraker-lines.log): each line naming it, and the
+        lines under it that belong to it (a traceback), scrubbed and
+        written as they're found."""
+        import zipfile
+        from . import scrub as scrubmod
+        info = zipfile.ZipInfo("logs/moonraker-pushraker-lines.log",
+                               time.localtime()[:6])
+        info.compress_type = zipfile.ZIP_DEFLATED
+        held: List[str] = []
+        size = 0
+        mine = False
+        read = 0
+        with open(path, encoding="utf-8", errors="replace") as f, \
+                z.open(info, "w", force_zip64=True) as out:
+            for line in f:
+                read += len(line)
+                if moved is not None and read % (1 << 16) < len(line):
+                    moved(read)
+                if re.match(r"\d{4}-\d\d-\d\d ", line):
+                    mine = "pushraker" in line.lower()
+                if mine:
+                    held.append(line)
+                    size += len(line)
+                    if size >= 1 << 20:
+                        out.write(scrubmod.scrub_text(
+                            "".join(held), literals).encode("utf-8"))
+                        held, size = [], 0
+            if held:
+                out.write(scrubmod.scrub_text(
+                    "".join(held), literals).encode("utf-8"))
 
     @staticmethod
     def _diag_log_lines(path: str) -> str:
@@ -3272,45 +3863,43 @@ class PushNotifications:
             raise bootguard.TooHeavy(
                 f"stopped: the printer has only {free} MB of memory free")
 
-    def _add_history(self, data: bytes) -> bytes:
-        """The diagnostics .zip with this printer's notification history
-        added: each notification's record (scrubbed) and its photos (as
-        they are: the page says so). A failure leaves the file as it
-        was."""
-        import io
+    def _add_history(self, path: str) -> None:
+        """The diagnostics .zip at `path` with this printer's notification
+        history added: each notification's record (scrubbed) and its
+        photos (as they are: the page says so), copied from disk into the
+        file. A failure stops there: what was added stays, the .zip still
+        whole."""
         import zipfile
         from . import scrub as scrubmod
         folder = self.history.folder
         if not os.path.isdir(folder):
-            return data
+            return
         try:
-            buf = io.BytesIO(data)
             left = self.DIAG_PHOTOS_MAX if self._on_printer else None
-            with zipfile.ZipFile(buf, "a", zipfile.ZIP_DEFLATED) as z:
+            with zipfile.ZipFile(path, "a", zipfile.ZIP_DEFLATED,
+                                 compresslevel=1) as z:
                 for ident in sorted(os.listdir(folder)):
                     sub = os.path.join(folder, ident)
                     if not histmod.RX_ID.match(ident) or \
                             not os.path.isdir(sub):
                         continue
                     for name in sorted(os.listdir(sub)):
-                        path = os.path.join(sub, name)
+                        p = os.path.join(sub, name)
                         arc = f"notification-history/{ident}/{name}"
                         if name == "entry.json":
-                            with open(path, encoding="utf-8") as f:
+                            with open(p, encoding="utf-8") as f:
                                 z.writestr(arc, scrubmod.scrub_text(f.read()))
                             continue
-                        size = os.path.getsize(path)
+                        size = os.path.getsize(p)
                         if size > histmod.PICTURE_MAX or (
                                 left is not None and size > left):
                             continue
                         if left is not None:
                             left -= size
-                        z.write(path, arc, compress_type=zipfile.ZIP_STORED)
-            return buf.getvalue()
+                        z.write(p, arc, compress_type=zipfile.ZIP_STORED)
         except Exception:
             logging.exception("[pushraker] diagnostics: notification "
                               "history not added")
-            return data
 
     async def _ep_notification(self, how: str, args: Dict[str, Any]
                                ) -> Dict[str, Any]:
@@ -3417,12 +4006,13 @@ class PushNotifications:
             path = os.path.join(tmp, name)
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2, ensure_ascii=False)
-            self.apprise_log.take(channel)
+            mine = AppriseLog.tag(ap)
+            self.apprise_log.take(channel, mine)
             ok = await ap.async_notify(title=title, body=body, attach=path)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
         if not ok:
-            why = short_cause(self.apprise_log.take(channel))
+            why = short_cause(self.apprise_log.take(channel, mine))
             raise self.server.error(f"Not sent to {what}"
                                     + (f" ({why})" if why else ""), 502)
         return {"name": name, "sent": what}
@@ -3662,9 +4252,26 @@ class PushNotifications:
                     except (OSError, cfgmod.SecretsNotRestored) as e:
                         notes.append("Incoming webhooks not restored: "
                                      f"{e}")
+        # (one restored without what it needs is saved with its problem:
+        # not sent to until that's entered)
+        restored = {str(x.get("id")) for x in data.get("destinations") or []
+                    if isinstance(x, dict)} if dests is not None else set()
         if off:
             notes.append("Restored switched off (enter its token, password "
                          "or webhook URL): " + ", ".join(off) + ".")
+        # Kept with a problem (not sent to until it's fixed): any problem
+        # but a secret to enter, named as it is
+        probs = [x for x in (self.settings or {}).get("destinations") or []
+                 if x.get("problem") and str(x.get("id")) in restored
+                 and str(x.get("name") or x.get("id")) not in off]
+        # (a token, password or webhook URL to enter: the window said a
+        # backup never holds one, and each is marked on the page; no line)
+        bad = [f"{x.get('name') or x.get('id')} ({x['problem']})"
+               for x in probs
+               if x.get("problem_field") not in cfgmod.SECRET_FIELDS]
+        if bad:
+            notes.append("Restored, not sent to until set up: "
+                         + "; ".join(bad) + ".")
         if all_off:
             notes.append("Notifications restored switched off: a setting "
                          "needs attention.")
@@ -3880,6 +4487,13 @@ class PushNotifications:
         every printer), {mb} sets its log's maximum size."""
         if web_request.get_action() == "POST":
             args = web_request.get_args()
+            if args.get("action") == "clear":
+                # Reset › Log files: Pushraker's log files emptied
+                await self.eventloop.run_in_thread(debuglog.clear)
+                return {"debug": debuglog.debug, "mb": debuglog.debug_mb,
+                        "free_mb": debuglog.free_mb()}
+            if args.get("mb") == "default":
+                args = dict(args, mb=debuglog.DEBUG_MB)
             if args.get("mb") is not None:
                 # The log's maximum size with debug logging on
                 try:
@@ -3912,6 +4526,12 @@ class PushNotifications:
         try:
             s = cfgmod.validate(data, self.settings, self.env)
             await self.eventloop.run_in_thread(cfgmod.dest_lookups, s)
+            # Its tab's Send Test, on one not set up: what's wrong with it
+            # (it isn't sent to until that's fixed)
+            for d in s.get("destinations") or []:
+                if only and d.get("id") == only and d.get("problem"):
+                    raise cfgmod.ConfigError(
+                        str(d["problem"]), str(d.get("problem_field") or ""))
 
             async def quiet() -> Dict[str, Any]:
                 # (its own task: the flag goes no further than the test)
@@ -4030,7 +4650,8 @@ class PushNotifications:
                     "webhook" if url.startswith("json") else
                     {"pntfy": "ntfy", "ntfys": "ntfy"}.get(
                         url.split(":", 1)[0], url.split(":", 1)[0]))
-                self.apprise_log.take(channel)
+                mine = AppriseLog.tag(ap)
+                self.apprise_log.take(channel, mine)
                 lines.append(f"Sending to {target}...")
                 pictured = bool(path) and not url.startswith("gotify")
                 ok = await ap.async_notify(
@@ -4038,7 +4659,7 @@ class PushNotifications:
                     attach=None if url.startswith("gotify") else path)
                 tries, why = 1, ""
                 if not ok and path:
-                    why = short_cause(self.apprise_log.take(channel))
+                    why = short_cause(self.apprise_log.take(channel, mine))
                     tlog.append([time.time(), "Attempt 1: "
                                  + (why or "failed")])
                     lines.append("Sending failed; retrying without the image")
@@ -4054,7 +4675,8 @@ class PushNotifications:
                     tlog.append([time.time(), f"Attempt {tries}: sent"])
                 else:
                     failed += 1
-                    why = short_cause(self.apprise_log.take(channel)) or why
+                    why = short_cause(
+                        self.apprise_log.take(channel, mine)) or why
                     tlog.append([time.time(), f"Attempt {tries}: "
                                  + (why or "failed")])
                     lines.append(f"!! Not delivered to {target}"
@@ -4307,6 +4929,7 @@ class PushNotifications:
                          {"filament": resolve(tp.Token("", e, ["filament"], ""))}
                          or {})
                 d["slot"] = resolve(tp.Token("", e, ["slot"], ""))
+                d["label"] = self._toolhead(ch)
                 d["name"] = self._ext_name(ch)
                 out.append(d)
             return out
@@ -4333,8 +4956,12 @@ class PushNotifications:
             host = urlparse(self.web_ui_url).hostname or ""
         except Exception:
             pass
+        # The printer's own name on the network (Klipper's): standalone,
+        # this computer's is the Docker host's, not the printer's
+        hostname = str(getattr(self, "_hostname", "") or "")
         try:
-            hostname = socket.gethostname()
+            hostname = hostname or (socket.gethostname()
+                                    if self._on_printer else "")
         except Exception:
             hostname = ""
         try:
@@ -4356,6 +4983,11 @@ class PushNotifications:
                "pushraker_version": __version__,
                "moonraker_version": moonraker,
                "klipper_version": self._klipper_version,
+               # The cameras by name ({% set camera = "..." %} picks one),
+               # and the default one
+               "cameras": list((self.env.cameras if self.env else {})
+                               or {}) or None,
+               "camera": (self.settings or {}).get("camera") or None,
                "links": {"web_ui": self.web_ui_url or None,
                          "camera": self.camera_url or None,
                          "errors": self.error_index_url or None}}
@@ -4426,13 +5058,17 @@ class PushNotifications:
         template that loops for long doesn't hold up the printer. Also
         what the template set ({% set priority = ... %})."""
         try:
-            return await asyncio.wait_for(self.eventloop.run_in_thread(
-                self._render_in_zone, text, ctx, tz,
-                asyncio.get_running_loop(), threading.get_ident()),
-                TEMPLATE_TIMEOUT)
+            loop = asyncio.get_running_loop()
+            args = (self._render_in_zone, text, ctx, tz, loop,
+                    threading.get_ident())
+            # (the tests' stand-in runs work in place, in a set order)
+            work = loop.run_in_executor(RENDER_POOL, *args) \
+                if lowprio.USE_POOL else self.eventloop.run_in_thread(*args)
+            return await asyncio.wait_for(work, TEMPLATE_TIMEOUT)
         except asyncio.TimeoutError:
-            raise jj.TemplateTimeout(
-                f"took longer than {TEMPLATE_TIMEOUT:.0f} seconds") from None
+            raise jj.TemplateBusy(
+                f"wasn't done in {TEMPLATE_TIMEOUT:.0f} seconds (this "
+                "computer is very busy)") from None
 
     @staticmethod
     def _one_line(title: str) -> str:
@@ -4472,6 +5108,12 @@ class PushNotifications:
         topic = str(cv.get("topic", tv.get("topic", "")) or "").strip()
         if cfgmod.RX_TOPIC.fullmatch(topic):
             sets["topic"] = topic
+        # {% set camera = "Nozzle" %}: the picture from this camera (by
+        # name, as machine.cameras lists them); one the printer doesn't
+        # have: the notification's own
+        cam = str(cv.get("camera", tv.get("camera", "")) or "").strip()
+        if cam and cam in ((self.env.cameras if self.env else {}) or {}):
+            sets["camera"] = cam
         # {% set destinations = ["ntfy", "Email"] %}: only these;
         # {% set skip = ["ntfy 2"] %}: not these (by name)
         for name in ("destinations", "skip"):
@@ -4569,7 +5211,8 @@ class PushNotifications:
             fil["grams_full"] = self._full_weight(spool)
             fil["percent_left"] = self._percent(fil["grams_left"],
                                                 fil["grams_full"])
-        out = {"filament": fil or None, "slot": vals.get("slot")}
+        out = {"filament": fil or None, "slot": vals.get("slot"),
+               "label": self._toolhead(ch)}
         if sample and not fil:
             name, mat, vendor, colour, _, _ = \
                 SAMPLE_FILAMENTS[ch % len(SAMPLE_FILAMENTS)]
@@ -4697,6 +5340,10 @@ class PushNotifications:
                 # Until printing begins, the ETA allows for the printer's
                 # preparation (job.time.prep)
                 "prep": self._dur(prep) if prep else None,
+                # The same, only when every part of it is known: Print
+                # started's "ETA to start of first layer"
+                "first_layer": self._dur(prep)
+                if prep and self._prep_known(sample) else None,
                 "eta": self._eta(default + prep if default is not None
                                  else None, sample)}
 
@@ -4712,11 +5359,83 @@ class PushNotifications:
     def error_index_url(self, url: str) -> None:
         self._error_index_url = url
 
+    def _prep_allowance(self, sample: bool = False) -> float:
+        """Seconds the printer's preparation is expected to take: the
+        profile's prep_minutes (every print's, measured: as it is), plus
+        each pre-print calibration chosen for this job that the profile
+        times (prep_steps; a per-toolhead one once per toolhead it runs
+        on) with 10% more, rounded to the minute. 0: not known."""
+        base = float(self.printer.prep_minutes or 0)
+        if not base:
+            return 0.
+        steps = getattr(self.printer, "prep_steps", None) or {}
+        extra = sum(float(steps.get(f) or 0) for f, _ in
+                    self._prep_chosen(sample))
+        return math.floor(base + extra * 1.1 + .5) * 60.
+
+    def _prep_chosen(self, sample: bool = False) -> List[Any]:
+        """The job's chosen pre-print calibrations, (flag, toolhead)."""
+        if sample:
+            # The preview: every calibration the profile times, once
+            steps = getattr(self.printer, "prep_steps", None) or {}
+            return [(f, None) for f in steps]
+        return list(getattr(self, "_pp_chosen", ()) or ())
+
+    def _preprint_values(self, sample: bool = False) -> Any:
+        """job.preprint: the calibrations chosen, each one the harness
+        names by id with .enabled, .time (its estimate as counted for the
+        ETA: 10% more, per toolhead) and .toolheads."""
+        prof = self.printer
+        cal = prof.preprint_calibrations or {}
+        ids = getattr(prof, "preprint_ids", None) or {}
+        steps = getattr(prof, "prep_steps", None) or {}
+        tools = self._preprint_per_tool()
+        if sample:
+            # The preview: each one chosen, a per-toolhead one on two
+            chosen = [(f, i) for f in cal for i in
+                      ((2, 3) if f in tools else (None,))]
+        else:
+            chosen = list(getattr(self, "_pp_chosen", ()) or ())
+        names = [cal[f] for f in cal if sample] if sample \
+            else list(getattr(self, "_pp_names", []) or [])
+        each: Dict[str, Any] = {}
+        for flag, cid in ids.items():
+            mine = [i for f, i in chosen if f == flag]
+            on = bool(mine)
+            per = [i for i in mine if i is not None]
+            mins = steps.get(flag)
+            each[cid] = {
+                "enabled": on,
+                "time": self._dur(float(mins) * 1.1 * 60.
+                                  * max(1, len(per)))
+                if on and mins else None,
+                "toolheads": ", ".join(f"T{i}" for i in sorted(per))
+                or None}
+        return tp.Calibrations(names, each)
+
+    def _preprint_per_tool(self) -> Set[str]:
+        """The pre-print calibrations that run per toolhead (a toolhead
+        in preprint_codes)."""
+        return {f for f, i in (getattr(self.printer, "preprint_codes", None)
+                               or {}).values() if i is not None}
+
+    def _prep_known(self, sample: bool = False) -> bool:
+        """Whether the whole preparation can be estimated: the profile's
+        own time known, and every calibration chosen timed (one not
+        timed: no estimate, job.time.first_layer empty)."""
+        steps = getattr(self.printer, "prep_steps", None) or {}
+        # (a printer that can't tell which calibrations a job chose: not
+        # known in advance, the Creality Hi's start macro, the A1's)
+        if not self.printer.preprint_calibrations:
+            return False
+        return bool(self.printer.prep_minutes) and all(
+            steps.get(f) for f, _ in self._prep_chosen(sample))
+
     def _prep_left(self, printed: float) -> float:
         """Seconds of the printer's usual preparation still to come (the
         profile's prep_minutes): only before printing begins, less the
         time the print job has already been preparing."""
-        allowance = self.printer.prep_minutes * 60.
+        allowance = self._prep_allowance()
         if not allowance or printed > 0. or not self._job_active:
             return 0.
         total = float(self._status["print_stats"].get("total_duration")
@@ -4792,7 +5511,7 @@ class PushNotifications:
             "filaments": fils,
             "pauses": self._pauses_values(self._job_pauses),
             "objects": self._objects_values(),
-            "preprint": list(self._pp_names) or None,
+            "preprint": self._preprint_values(),
             "extruders": sorted({f["extruder"] for f in used
                                  if f.get("extruder")},
                                 key=lambda e: self._ext_index(e) or 0)
@@ -4934,14 +5653,14 @@ class PushNotifications:
         return {"file": SAMPLE_FILE, "progress": 42.3,
                 "layer": 120, "layers": 285, "plate": "Textured PEI Plate",
                 "queue": self._queue_summary(queue, SAMPLE_LEFT, sample=True),
-                "preprint": ["Bed levelling", "Flow calibration"],
+                "preprint": self._preprint_values(sample=True),
                 "pauses": self._pauses_values([self._sample_pause(1)]),
                 "objects": {"count": 3, "names": ["Base", "Lid", "Hinge"],
                             "current": "Lid", "by_object": True,
                             "excluded": 1},
                 "time": dict(self._times(
                     spread, SAMPLE_LEFT, 18 * 3600 + 51 * 60, sample=True,
-                    prep=self.printer.prep_minutes * 60.),
+                    prep=self._prep_allowance(sample=True)),
                              estimated=self._dur(46 * 3600 + 3 * 60),
                              started=self._clock_at(
                                  time.time() - (18 * 3600 + 51 * 60), True),
@@ -5096,7 +5815,15 @@ class PushNotifications:
                     obj, bool(self.spoolman_url))
             except Exception as e:
                 logging.warning("[pushraker] harness catalogue: %s", e)
-            heads.append(tp.node(obj, hint=f"toolhead {ch + 1}",
+            # Its name as the printer gives it (toolhead_labels)
+            kids.append(tp.node("label",
+                                info="As the printer names it (Right "
+                                "nozzle on a Bambu Lab H2D), else "
+                                "Toolhead 1, 2…",
+                                token=f"{obj}.label"))
+            heads.append(tp.node(obj, hint=self._toolhead(ch).lower()
+                                 if getattr(self.printer, "toolhead_labels",
+                                            ()) else f"toolhead {ch + 1}",
                                  children=kids))
             placed.add(obj)
         if heads:
@@ -5143,6 +5870,13 @@ class PushNotifications:
             # What the notification can also have, for the tree (the
             # preview shows the plain case)
             event.update(SAMPLE_EXTRA.get(key, {}))
+            # Values in minutes, replaced by durations (seconds): they
+            # still work in older templates, but aren't offered
+            for k in OLD_MINUTES:
+                event.pop(k, None)
+            if isinstance(event.get("chamber"), dict):
+                event["chamber"] = {k: v for k, v in event["chamber"].items()
+                                    if k != "stalled_minutes"}
             tv = self._time_values()
             parts = self._value_tree("event.time", {
                 k: v for k, v in tv.items() if k != "clock"})
@@ -5416,6 +6150,14 @@ class PushNotifications:
                         "calibrations), before printing begins: a rough "
                         "figure, added to the ETA. Empty once printing.")]
                   if self.printer.prep_minutes else []),
+                *([leaf("time.first_layer", info="Print started: how long "
+                        "until the first layer starts, when every part of "
+                        "the preparation can be estimated (each pre-print "
+                        "calibration chosen timed). Empty otherwise.")]
+                  # (a printer that can't tell which calibrations a job
+                  # chose never has it: the Creality Hi)
+                  if self.printer.prep_minutes
+                  and self.printer.preprint_calibrations else []),
                 leaf("time.started", info="When it was sent to print; "
                      "the date when that was another day."),
                 leaf("time.sliced", info="When the slicer made the file "
@@ -5465,8 +6207,24 @@ class PushNotifications:
                                              info="Any message the slicer "
                                              "put with it."),
                   leaf("pause#.kind")]),
-            leaf("preprint", info="Pre-print calibrations chosen "
-                 "(Snapmaker U1)."),
+            n("preprint", token="job.preprint",
+              hint="Bed levelling, Flow calibration",
+              info="Pre-print calibrations chosen (printers that report "
+              "them, like the Snapmaker U1). Each by its id: "
+              ".enabled, .time (its estimate, a duration), .toolheads.",
+              children=[n(cid, children=[
+                  leaf(f"preprint.{cid}.enabled", hint="yes / no",
+                       info="Chosen for this print."),
+                  *([leaf(f"preprint.{cid}.time", info="Its estimated "
+                          "time, as counted in the ETA (10% more; per "
+                          "toolhead).")]
+                    if (getattr(self.printer, "prep_steps", None) or {})
+                    .get(flag) else []),
+                  *([leaf(f"preprint.{cid}.toolheads", hint="T2, T3",
+                          info="The toolheads it runs on.")]
+                    if flag in self._preprint_per_tool() else [])])
+                  for flag, cid in (getattr(self.printer, "preprint_ids",
+                                            None) or {}).items()]),
             n("state", hint="printing, paused…", token="job.state",
               info="Klipper's: standby, printing, paused, complete, "
               "cancelled, error."),
@@ -5493,9 +6251,8 @@ class PushNotifications:
                                      cfgmod.CONTENTS_MAX)
         out: Dict[str, Any] = {"title": "", "text": "", "error": None,
                                "live_job": self._job_active or self._busy(),
-                               "placeholders": [m.group(0) for m in
-                                                jj.RX_PLACEHOLDER.finditer(
-                                                    title + contents)]}
+                               "placeholders": jj.placeholders(title)
+                               + jj.placeholders(contents)}
         when = cfgmod.clean_text(args.get("when", ""), cfgmod.WHEN_MAX)
         texts = [title, contents] + ([cfgmod.when_template(when)]
                                      if when.strip() else [])
@@ -5508,7 +6265,8 @@ class PushNotifications:
                 out["when_now"] = (await self._render(
                     cfgmod.when_template(when), ctx)) == "1"
             except jj.TemplateError as e:
-                out["error"] = {"field": "when", "message": str(e)}
+                out["error"] = {"field": "when",
+                                "message": cfgmod.when_error(str(e), when)}
             left = jj.RX_PLACEHOLDER.search(when)
             if left:
                 out["placeholders"].append(left.group(0))
@@ -5562,11 +6320,21 @@ class PushNotifications:
         if key == "printer_on":
             return {"uptime": "1 min 12 s"}
         if key == "reconnected":
-            return {"kind": "restored", "down": "42 min", "down_minutes": 42,
+            return {"kind": "restored", "down": tp.Duration(42 * 60),
+                    "down_minutes": 42,
                     "lost_priority": "high"}
         if key == ERROR_ROW:
             return {"what": "Couldn't send 'Print started' to ntfy",
                     "cause": "connection refused", "count": 3}
+        if key == "pushraker_hardware":
+            return {"plugins": ["BMCU-Klipper"],
+                    "how": "Install it: Pushraker › Plugins and harnesses."}
+        if key == "pushraker_diagnostics":
+            return {"file": "pushraker-diagnostics-Voron-2026-12-21-1430.zip",
+                    "size_mb": 48.0,
+                    "url": "http://voron.local/server/files/logs/"
+                           "pushraker-diagnostics-Voron-2026-12-21-1430.zip",
+                    "kept": tp.Duration(24 * 3600)}
         if key == "pushraker_update":
             return {"what": "Pushraker", "version": "0.5.1",
                     "current": "0.5.0",
@@ -5623,20 +6391,21 @@ class PushNotifications:
         if key == "chamber_fault":
             return {"file": file, "chamber": {
                 "kind": "stalled", "temperature": 38., "target": 45.,
-                "stalled_minutes": 10, "waiting": True}}
+                "stalled": tp.Duration(600), "stalled_minutes": 10,
+                "waiting": True}}
         if key == "dryer_done":
             return {"dryer": "VDS", "chamber": "A", "temperature": 55.,
-                    "humidity": 18., "minutes": 0}
+                    "humidity": 18., "minutes": 0, "left": tp.Duration(0)}
         if key == "dryer_fault":
             return {"dryer": "VDS", "chamber": "A", "temperature": 92.,
-                    "humidity": 12., "minutes": 140,
+                    "humidity": 12., "minutes": 140, "left": tp.Duration(140 * 60),
                     "fault": "over temperature", "fault_code": "E004"}
         if key == "dryer_lost":
             return {"dryer": "VDS", "kind": "lost", "seconds": 30,
                     "error": "it reports a communication fault"}
         if key == "dryer_humid":
             return {"dryer": "VDS", "chamber": "B", "temperature": 24.,
-                    "humidity": 46., "minutes": 0, "limit": 40}
+                    "humidity": 46., "minutes": 0, "left": tp.Duration(0), "limit": 40}
         if key == "filament_change":
             name, sid, rem, _col = SAMPLE_SPOOLS[0]
             return {"loaded": True, "extruder": self._ext_name(0),
@@ -5865,25 +6634,33 @@ class PushNotifications:
             return loop.run_in_executor(lowprio.POOL, fn, *a)
         if action == "banner":
             cur = args.get("current")
-            return {"closed": reg.banner(
-                cur if isinstance(cur, list) else [],
+            # (off the loop: the registry's lock is held through a
+            # plugin's whole download)
+            return {"closed": await low(
+                reg.banner, cur if isinstance(cur, list) else [],
                 bool(args.get("close")))}
         if action:
             versions: List[Dict[str, Any]] = []
             replaces: Optional[Dict[str, str]] = None
             try:
                 ext_id = str(args.get("id") or "")
-                if self._on_printer and self._busy():
+                # (its update check and link are settings, saved like the
+                # rest; as standalone's)
+                if self._on_printer and self._busy() and \
+                        action not in ("auto", "link", "option"):
                     raise RuntimeError("Not while printing")
                 if action == "ready":
                     # Asked before a download is announced
                     return {"ready": True}
                 if action == "install":
                     await low(reg.install, ext_id, log)
+                    await low(reg.hardware_decline, "printer", ext_id, False)
                 elif action == "check":
                     await low(reg.check_updates)
                 elif action == "update":
                     await low(reg.update, ext_id, log)
+                    if ext_id == "helixscreen":
+                        await self.screen_follow("update", log)
                 elif action == "remove":
                     if ext_id not in reg.catalog and \
                             ext_id not in reg.third_party():
@@ -5891,7 +6668,17 @@ class PushNotifications:
                     # (named as the page names it, before it's gone)
                     shown = str((reg.manifest(ext_id) or {}).get("name")
                                 or ext_id)
+                    if ext_id == "helixscreen":
+                        # Its part on the printer's screen goes with it
+                        await self.screen_follow("remove", log)
                     await low(reg.remove, ext_id)
+                    # Its data here goes with it (its typed Web UI link)
+                    if ext_id in ((self.settings or {}).get("plugin_links")
+                                  or {}):
+                        await self.set_plugin_link(ext_id, "")
+                    # (removed on purpose: its hardware coming back isn't
+                    # reported as new)
+                    await low(reg.hardware_decline, "printer", ext_id, True)
                     log.append(f"Removed {shown}")
                 elif action == "repo":
                     got = await low(reg.install_repo,
@@ -5911,14 +6698,46 @@ class PushNotifications:
                 elif action == "version":
                     await low(reg.install_version, ext_id,
                               str(args.get("version") or ""), log)
+                    if ext_id == "helixscreen":
+                        await self.screen_follow("update", log)
                 elif action == "release":
                     await low(reg.release, ext_id, log)
+                    if ext_id == "helixscreen":
+                        await self.screen_follow("update", log)
                 elif action == "revert":
                     # Someone else's version gone, Pushraker's own back
                     if not reg.custom(ext_id):
                         raise RuntimeError(f"{ext_id} is Pushraker's own")
                     await low(reg.remove, ext_id)
                     log.append(f"{ext_id}: back to Pushraker's release")
+                    if ext_id == "helixscreen" and reg.installed(ext_id):
+                        await self.screen_follow("update", log)
+                elif action == "link":
+                    # Settings › its web page on this printer, typed or
+                    # back to the default
+                    try:
+                        await self.set_plugin_link(
+                            ext_id, str(args.get("url") or ""))
+                    except cfgmod.ConfigError as e:
+                        raise RuntimeError(str(e))
+                    log.append(str((reg.manifest(ext_id) or {}).get("name")
+                                   or ext_id) + ": link "
+                               + ("set" if args.get("url") else
+                                  "back to the default"))
+                elif action == "option":
+                    # Settings › one of the plugin's own settings (its
+                    # manifest's "options"), as standalone's
+                    await low(reg.set_option, ext_id,
+                              str(args.get("key") or ""), args.get("value"))
+                    log.append(str((reg.manifest(ext_id) or {}).get("name")
+                                   or ext_id) + ": setting saved")
+                elif action == "auto":
+                    # Settings › Automatically check for updates (this
+                    # plugin's own), as standalone's
+                    await low(reg.set_auto, ext_id, bool(args.get("on")))
+                    log.append(str((reg.manifest(ext_id) or {}).get("name")
+                                   or ext_id) + ": automatic update check "
+                               + ("on" if args.get("on") else "off"))
                 else:
                     raise RuntimeError("Unknown action")
             except extensions.Replaces as e:
@@ -5932,7 +6751,9 @@ class PushNotifications:
                 error = str(e)
         if action == "versions":
             return {"versions": versions, "error": error}
-        applied = bool(action) and not error and await self._repick()
+        # (a link is a setting: no plugin changed)
+        applied = bool(action) and not error and action != "link" \
+            and await self._repick()
         objs = list(self.printer.objects)
         return {"mode": "printer" if self._on_printer else "standalone",
                 "printer": {"name": self.printer.name,
@@ -5940,12 +6761,23 @@ class PushNotifications:
                                                "generic")},
                 "known": bool(objs),
                 "extensions": reg.overview(objs, self._on_printer),
-                # Plugin updates: what's newer, and when that was read
+                # Plugin updates: what's newer, and when that was read;
+                # each one's own automatic check, and the one for all
                 "updates": reg.updates(), "checked": reg.checked(),
+                "auto": {x["id"]: reg.auto(x["id"])
+                         for x in reg.overview(objs, self._on_printer)},
+                "auto_global": bool(getattr(selfupdate, "auto", True)),
+                # Each plugin's web page here (Settings › Web UI)
+                "links": self.plugin_links(),
                 # Every official harness (no connector): here or not, its
                 # version (updated from the page, never installed there)
                 "harness_list": sorted(
-                    ({"id": i, "name": m.get("name") or i,
+                    ({"id": i,
+                      # Someone else's version: its own name and version,
+                      # and ours, which it replaces (as standalone's)
+                      "name": (reg.manifest(i) or m).get("name") or i,
+                      "replaces": str(m.get("name") or i)
+                      if reg.custom(i) else "",
                       "installed": True,
                       "models": [x for x in m.get("models") or []
                                  if x not in (m.get("experimental") or [])],
@@ -5954,15 +6786,19 @@ class PushNotifications:
                       # The connector it runs on, as the page names it
                       "connector": extensions.CONNECTOR_LABELS.get(
                           str(m.get("connector") or ""), ""),
-                      "version": str(m.get("version") or "")}
+                      "version": str((reg.manifest(i) or m).get("version")
+                                     or "")}
                      for i, m in reg.catalog.items()
                      if m.get("kind") == "harness" and reg.updatable(m)
                      and reg.installed(i)),
                     key=lambda x: x["name"].lower()),
+                # The rest, shown under it (what's supported)
+                "harness_other": reg.harnesses_other(),
                 "log": log, "error": error,
                 # A third-party one with an official one's id: asked first
                 "replaces": replaces if action else None,
-                "restart": bool(action) and not error and not applied}
+                "restart": bool(action) and not error and not applied
+                and action != "link"}
 
     async def _ep_codemirror_js(self, web_request: Any) -> Dict[str, Any]:
         """The installed CodeMirror, for the page to load (None when it
@@ -6123,8 +6959,10 @@ class PushNotifications:
         data, why = self._picture(url)
         if data is None:
             if not quiet:
-                logging.warning("[pushraker] no snapshot from %s: %s",
-                                cam_shown(url), why)
+                # (named: on standalone this runs in a thread, where the
+                # log line has no printer of its own)
+                logging.warning("[pushraker] %s: no snapshot from %s: %s",
+                                self.name, cam_shown(url), why)
             # No stand-in picture: the notification says why in its text
             return SnapshotProblem("", why)
         tmpdir = tempfile.mkdtemp(prefix="pushraker_")
@@ -6158,6 +6996,14 @@ class PushNotifications:
                 return self.printer.snapshot(url[len("printer:"):], ctx)
             except Exception as e:
                 return None, f"the printer's camera failed ({e})"
+        if self._on_printer and url.lower().startswith(("rtsp://",
+                                                        "rtsps://")):
+            # FFmpeg decoding a 1080p picture takes about 23 MB more:
+            # never when the printer is short of it
+            free = bootguard.free_mb()
+            if 0 <= free < bootguard.MIN_FREE_MB + FFMPEG_MB:
+                return None, (f"not taken: the printer has only {free} MB "
+                              "of memory free")
         return self._read_picture(url)
 
     @staticmethod
@@ -6167,17 +7013,51 @@ class PushNotifications:
         converted. Or why there's none. http and https only."""
         parts = urllib.parse.urlsplit(url)
         scheme = parts.scheme.lower()
-        # Video streams need a decoder (ffmpeg) or a live connection
-        kind = "RTSP" if scheme in ("rtsp", "rtsps") else \
-            "WebRTC" if scheme.startswith(("webrtc", "ws")) else \
+        if scheme in ("rtsp", "rtsps"):
+            # RTSP: through the FFmpeg plugin (one for every printer)
+            reg = extensions.REGISTRY
+            mod = reg.module("ffmpeg") if reg.installed("ffmpeg") else None
+            if mod is None or not mod.program():
+                return None, NO_FFMPEG
+            try:
+                return mod.snapshot(url, secret=parts.password or ""), ""
+            except Exception as e:
+                why = str(e)
+                # (FFmpeg's own trouble, not the camera's: as it says)
+                if "FFmpeg" in why:
+                    return None, why
+                return None, f"the camera didn't answer ({why})"
+        # Video streams need a decoder or a live connection
+        kind = "WebRTC" if scheme.startswith(("webrtc", "ws")) else \
             "HLS" if parts.path.lower().endswith(".m3u8") else ""
         if kind:
             return None, f"Error: {kind} stream snapshots unsupported."
         if scheme not in ("http", "https"):
             return None, "only http and https camera addresses are read"
         deadline = time.monotonic() + SNAPSHOT_TOTAL
+        # A user name and password in the address (http://user:pw@cam/…):
+        # sent as the login they are (urllib takes them for a port, and
+        # its error then spelled the password out, into the notification,
+        # the log and the history)
+        req: Any = url
+        secret = parts.password or ""
+        if parts.username or parts.password:
+            import base64
+            host = parts.hostname or ""
+            if ":" in host:
+                host = f"[{host}]"
+            try:
+                port = f":{parts.port}" if parts.port else ""
+            except ValueError:
+                port = ""
+            req = urllib.request.Request(
+                urllib.parse.urlunsplit((parts.scheme, host + port,
+                                         parts.path, parts.query, "")),
+                headers={"Authorization": "Basic " + base64.b64encode(
+                    f"{urllib.parse.unquote(parts.username or '')}:"
+                    f"{urllib.parse.unquote(secret)}".encode()).decode()})
         try:
-            with urllib.request.urlopen(url, timeout=SNAPSHOT_TIMEOUT) as resp:
+            with urllib.request.urlopen(req, timeout=SNAPSHOT_TIMEOUT) as resp:
                 buf = b""
                 while len(buf) <= SNAPSHOT_MAX:
                     if time.monotonic() > deadline:
@@ -6195,7 +7075,10 @@ class PushNotifications:
                         if end:
                             return buf[start:end], ""
         except Exception as e:
-            return None, f"the camera didn't answer ({e})"
+            why = str(e)
+            if secret:
+                why = why.replace(secret, "…")
+            return None, f"the camera didn't answer ({why})"
         if len(buf) > SNAPSHOT_MAX:
             return None, "no picture in the first 5 MB the camera sent"
         start = buf.find(b"\xff\xd8")
@@ -6240,19 +7123,23 @@ class PushNotifications:
         return path, ""
 
     async def _fetch_snapshot(self, quiet: bool = False,
-                              key: str = "") -> Optional[str]:
+                              key: str = "", url: Optional[str] = None
+                              ) -> Optional[str]:
         """A snapshot from the notification's camera (`key`: its template)
-        or the printer's."""
+        or the printer's; `url`: another camera's (one a template chose)."""
         return await self.eventloop.run_in_thread(
-            self._fetch_snapshot_sync, quiet, self.snapshot_urls.get(key))
+            self._fetch_snapshot_sync, quiet,
+            url if url is not None else self.snapshot_urls.get(key))
 
-    async def _wait_for_snapshot(self, timeout: float,
-                                 key: str = "") -> Optional[str]:
+    async def _wait_for_snapshot(self, timeout: float, key: str = "",
+                                 url: Optional[str] = None
+                                 ) -> Optional[str]:
         """Snapshot, waiting up to `timeout` for the camera to come up."""
         deadline = time.monotonic() + timeout
         while True:
             last = time.monotonic() + PL_CAMERA_POLL >= deadline
-            path = await self._fetch_snapshot(quiet=not last, key=key)
+            path = await self._fetch_snapshot(quiet=not last, key=key,
+                                              url=url)
             if (path and not getattr(path, "why", "")) or last:
                 return path
             await asyncio.sleep(PL_CAMERA_POLL)
@@ -6355,6 +7242,14 @@ class PushNotifications:
         overtaken (e.g. resumed arriving before paused). `camera_wait`
         gives the camera that long to come up (e.g. right after boot).
         """
+        if getattr(self, "_closed", False):
+            # (a printer removed, or Pushraker stopping: nothing more)
+            return False
+        # A Telegram chat or Discord user not found when saved: looked up
+        # again (in the background) each time, until it's found
+        if any(d.get("lookup_failed") and d.get("enabled") for d in
+               (self.settings or {}).get("destinations") or []):
+            self._spawn(self._retry_lookups())
         row = self.rows.get(rid)
         if row is None:
             return False
@@ -6444,7 +7339,22 @@ class PushNotifications:
             # notification draws one)
             if sets.get("image") and IMAGE_SET[sets["image"]] != "spool":
                 image = IMAGE_SET[sets["image"]]
-            if camera_wait and image == "snapshot" and not snapshot_ready:
+            chosen = str(((self.env.cameras or {}).get(sets["camera"])
+                          or {}).get("snapshot") or "") \
+                if sets.get("camera") and self.env else ""
+            if chosen and image == "snapshot" and \
+                    chosen != (self.snapshot_urls.get(key)
+                               or self.snapshot_url or ""):
+                # The camera the template chose (another than the
+                # notification's own): its picture, with the same wait for
+                # a camera coming up; one already taken dropped
+                self._drop_picture(snapshot if snapshot_ready else None)
+                snapshot, snapshot_ready = None, False
+                path = await self._wait_for_snapshot(camera_wait, key,
+                                                     chosen) \
+                    if camera_wait else await self._fetch_snapshot(
+                        key=key, url=chosen)
+            elif camera_wait and image == "snapshot" and not snapshot_ready:
                 path = await self._wait_for_snapshot(camera_wait, key)
             else:
                 path = await self._image(image, filename, snapshot,
@@ -6667,7 +7577,7 @@ class PushNotifications:
         elif dest.channel == "gotify":
             body = self._gotify_markdown(body.strip() or title)
             body, rest = self._update_changes(
-                body, self._md_escape,
+                rid, body, self._md_escape,
                 lambda t, u: f"[{self._md_escape(t)}]({u})")
             links = " · ".join(f"[{self._md_escape(t)}]({u})"
                                for t, u in self._links(rid, False) + rest)
@@ -6675,7 +7585,7 @@ class PushNotifications:
                 body += "\n\n" + links
         elif dest.channel == "discord" and discord is not None:
             body = discord.escape(body.strip() or title)
-            body, rest = self._update_changes(body, discord.escape,
+            body, rest = self._update_changes(rid, body, discord.escape,
                                               discord.link)
             links = " · ".join(discord.link(t, u)
                                for t, u in self._links(rid, False) + rest)
@@ -6717,11 +7627,16 @@ class PushNotifications:
         with the image inline. The headers are set right before each attempt
         (the channel sends one at a time)."""
         thread = self._thread_for(rid)
+        errors = thread is None and rid == "pushraker_error"
         if thread is None:
-            # Not about a print: the printer's one general thread
-            thread = {"id": "general." + hashlib.sha1(
-                self.name.encode("utf-8", "replace")).hexdigest()[:12],
-                "file": ""}
+            # Not about a print: the printer's one general thread.
+            # Pushraker's errors: a thread of their own, under their
+            # own subject (not every one is a printer's)
+            # One thread for all of them, whichever printer's
+            thread = {"id": "errors.pushraker" if errors else
+                      "general." + hashlib.sha1(self.name.encode(
+                          "utf-8", "replace")).hexdigest()[:12],
+                      "file": ""}
         headers: Dict[str, str] = {}
         # Gmail hides text a thread already showed ("•••"), so a repeated
         # notification (same fault twice) would look empty: the time at the
@@ -6733,6 +7648,8 @@ class PushNotifications:
         if thread is not None:
             subject = f"{self.name}: {shown(thread['file'])}" \
                 if thread["file"] else str(self.name)
+            if errors:
+                subject = "Pushraker error"
             ref = f"<{thread['id']}@push-notifications.u1>"
             headers = {"In-Reply-To": ref, "References": ref}
         text = body.strip() or title
@@ -6797,7 +7714,7 @@ class PushNotifications:
         def a(t: str, u: str) -> str:
             return f'<a href="{html.escape(u)}">{esc(t)}</a>'
         text = esc(body.strip() or title)
-        text, rest = self._update_changes(text, esc, a)
+        text, rest = self._update_changes(rid, text, esc, a)
         links = " · ".join(a(t, u) for t, u in self._links(rid, False)
                            + rest)
         if links:
@@ -6805,7 +7722,7 @@ class PushNotifications:
         return esc(title), text.replace("\n\n", "\n \n")
 
     def _update_changes(
-        self, text: str, esc: Callable[[str], str],
+        self, rid: str, text: str, esc: Callable[[str], str],
         link: Callable[[str, str], str]
     ) -> Tuple[str, List[Tuple[str, str]]]:
         """Software updates, where the text has links: each entry's
@@ -6815,6 +7732,10 @@ class PushNotifications:
         (name, url) of the entries whose line wasn't found (a custom
         template), for the links at the end."""
         rest: List[Tuple[str, str]] = []
+        if rid != "updates":
+            # (another notification sent while Software updates is on
+            # its way: not its links)
+            return text, rest
         for u in self._update_links:
             url = str(u.get("url") or "")
             if not url:
@@ -7186,7 +8107,8 @@ class PushNotifications:
                 # Each attempt waits for the server's answer before the next
                 # is scheduled. The last one is text only, in case the image
                 # is what the server rejects (e.g. no attachments allowed).
-                self.apprise_log.take(dest.channel)
+                mine = AppriseLog.tag(ap)
+                self.apprise_log.take(dest.channel, mine)
                 if attempt < attempts - 1 or path is None:
                     pictured = path is not None
                     ok = await ap.async_notify(
@@ -7208,7 +8130,7 @@ class PushNotifications:
                                else " (without the picture)")])
                 result.update(attempts=attempt + 1)
                 break
-            cause = short_cause(self.apprise_log.take(dest.channel))
+            cause = short_cause(self.apprise_log.take(dest.channel, mine))
             log.append([time.time(), f"Attempt {attempt + 1}: "
                         f"{cause or 'failed'}"])
             result.update(cause=cause, attempts=attempts)
@@ -7251,7 +8173,7 @@ class PushNotifications:
                 self._pushraker_error(
                     f"Couldn't send {shown_title!r} to "
                     f"{dest.name or dest.channel}",
-                    result.get("cause") or "failed", dest)
+                    result.get("cause") or "failed", dest, mine=True)
         return bool(ok)
 
     async def _wait_internet(self, what: str, title: str = "") -> bool:
@@ -7434,6 +8356,16 @@ class PushNotifications:
         return f"Estimated print time {format_duration(est)}" + (
             f", ETA {'~' if prep else ''}{clock}" if clock else "")
 
+    def _first_layer_line(self) -> str:
+        """Print started: "ETA to start of first layer ~6 min", when all
+        of the printer's preparation can be estimated (job.time
+        .first_layer)."""
+        prep = self._prep_left(float(
+            self._status["print_stats"].get("print_duration") or 0.))
+        if not prep or not self._prep_known():
+            return ""
+        return f"ETA to start of first layer ~{format_duration(prep)}"
+
     def _custom(self, rid: str) -> Optional[Dict[str, Any]]:
         """A custom notification's settings, by the component's name for
         it (custom_<name>)."""
@@ -7471,7 +8403,8 @@ class PushNotifications:
             edited = d is None or (tpl["title"], tpl["contents"]) != d
             logging.warning("[pushraker] %s template: %s", key, e)
             if key != ERROR_ROW:
-                self._pushraker_error(f"The {key} template", str(e))
+                self._pushraker_error(f"The {key} template", str(e),
+                                      mine=True)
             if not edited:
                 return title, body, {}
             if d is None:       # a custom notification: no default
@@ -7551,6 +8484,7 @@ class PushNotifications:
                     "started", self._title("started"),
                     self._lines(shown(filename),
                                 self._slicer_estimate(filename),
+                                self._first_layer_line(),
                                 self._queue_line(filename, starting=True),
                                 self._pauses_line(),
                                 self._preprint_line()),
@@ -7791,11 +8725,16 @@ class PushNotifications:
             logging.debug("[pushraker] job history: %s", e)
         logging.info("[pushraker] %s ended (%s) while the printer couldn't "
                      "be reached", ps.get("filename"), ps.get("state"))
+        gen = self._job_gen
         try:
             await self._report_unseen(ps, ago)
         finally:
-            self._job_active = False
-            self._pause_now = None
+            # (only while it's still that job: a send can take minutes
+            # (retries, no internet), and the next print job, started
+            # meanwhile, was switched off when this one's send finished)
+            if self._job_gen == gen:
+                self._job_active = False
+                self._pause_now = None
 
     # An MMU plugin's last error, by plugin (mmu_error(status)): the one
     # already there when Pushraker started isn't news
@@ -7933,7 +8872,10 @@ class PushNotifications:
         # error on the screen): one notification, in the MMU's words.
         # Wait for that one first.
         await asyncio.sleep(self.settle_time + 2.)
-        if key in self._mmu_covered:
+        # (covered by a fault sent just now: the same error days later,
+        # with no fault beside it, is its own notification again)
+        at = self._mmu_covered.pop(key, None)
+        if at is not None and time.monotonic() - at < self.settle_time + 30.:
             self._skip("error", f"{event['mmu']} error sent with the fault")
             return
         await self._send("error", self._title("error", kind=event["kind"]),
@@ -7967,9 +8909,10 @@ class PushNotifications:
 
     @staticmethod
     def _ended_event(ago: Optional[float]) -> Dict[str, Any]:
-        """event.unseen, event.ended_ago, event.ended_minutes."""
+        """event.unseen, event.ended_ago (a duration: seconds), and
+        event.ended_minutes (kept for older templates)."""
         return {"unseen": True,
-                "ended_ago": format_duration(ago) if ago is not None else "",
+                "ended_ago": tp.Duration(ago) if ago is not None else "",
                 "ended_minutes": int(ago // 60) if ago is not None else None}
 
     async def _report_end(
@@ -8049,14 +8992,19 @@ class PushNotifications:
         the bed is below the set temperature. Not when it already was (an
         unheated bed), when a new print job starts, or after
         BED_COOL_MAX. `ended_ago`: seconds since the end, for a watch
-        resumed after a restart (_resume_bed_watch). One watch at a time."""
-        if "bed_cooled" not in self.rows or self._bed_watching:
+        resumed after a restart (_resume_bed_watch). One watch at a time:
+        a newer print job's takes over from the last one's (refused, as it
+        was, a job that started and ended inside the older watch's wait
+        got no Bed cooled at all)."""
+        if "bed_cooled" not in self.rows:
             return
+        self._bed_gen = gen = getattr(self, "_bed_gen", 0) + 1
         self._bed_watching = True
         try:
-            await self._watch_bed_run(ended, filename, ended_ago)
+            await self._watch_bed_run(ended, filename, ended_ago, gen)
         finally:
-            self._bed_watching = False
+            if self._bed_gen == gen:
+                self._bed_watching = False
 
     async def _resume_bed_watch(self) -> None:
         """After Moonraker restarted (an update, a crash) the bed watch of a
@@ -8091,11 +9039,13 @@ class PushNotifications:
         await self._watch_bed(ended, filename, ended_ago=ago)
 
     async def _watch_bed_run(self, ended: str, filename: str,
-                             ended_ago: float) -> None:
+                             ended_ago: float, gen: int = 0) -> None:
         job, start = self._job_number, time.monotonic() - ended_ago
         limit = self.bed_cool
         first = True
         while time.monotonic() - start < BED_COOL_MAX:
+            if gen and getattr(self, "_bed_gen", gen) != gen:
+                return          # a newer watch has taken over
             if self._job_number != job:
                 self._skip("bed_cooled", "a new print job started")
                 return
@@ -8277,9 +9227,8 @@ class PushNotifications:
                            extra: str = "",
                            values: Optional[Dict[str, Any]] = None) -> None:
         """Send a custom notification (its condition turned true, or
-        G-code asked for it). `extra`: Jinja the G-code added, rendered on
-        its own and put at the end; what it sets wins over the
-        template's."""
+        G-code asked for it). `extra`: text the G-code added, put at the
+        end (see _gcode_values)."""
         rid = cfgmod.custom_rid(c["name"])
         if rid not in self.rows:
             self._skip(rid, "off")
@@ -8287,15 +9236,14 @@ class PushNotifications:
         self._custom_sent[c["name"]] = time.monotonic()
         self._custom_job[c["name"]] = (self._job_number, self._resumes)
         event = {"name": c["name"], "trigger": trigger, **(values or {})}
-        added, sets = "", {}
+        added: str = ""
+        sets: Dict[str, str] = {}
         if extra:
-            extra = extra.replace("\\n", "\n")
-            try:
-                ctx = await self._template_context([extra], event=event)
-                _t, added, sets = await self._render_pair("", extra, ctx)
-            except jj.TemplateError as e:
-                added = f"⚠️ Template error in the G-code: {e}"
-            sets = self._gcode_sets(sets, f"custom {c['name']}")
+            # Plain text put at the end, the values it names filled in.
+            # The notification's own template (written on the page) is
+            # the only template here
+            added = await self._gcode_values(
+                extra.replace("\\n", "\n"), event)
         await self._send(
             rid, f"🔔 {self.name} {c['name']}", "",
             filename=self._job_filename if self._job_active else "",
@@ -8632,49 +9580,62 @@ class PushNotifications:
             except Exception as e:
                 logging.warning("[pushraker] custom notifications: %s", e)
 
-    def _gcode_sets(self, sets: Dict[str, str], what: str
-                    ) -> Dict[str, str]:
-        """What Jinja from G-code set (which may come from a file someone
-        shared): a topic not on the public ntfy server, where anyone can
-        read any topic, so it can't send the printer's details elsewhere."""
-        sets = dict(sets)
-        st = self.settings or {}
-        if sets.get("topic") and any(
-                d["type"] == "ntfy" and cfgmod.is_public(str(d["server"]))
-                for d in st.get("destinations") or []):
-            logging.warning("[pushraker] ⚠️ %s: topic %r not used: on the "
-                            "public ntfy server G-code can't choose the "
-                            "topic", what, sets.pop("topic"))
-        return sets
+    async def _gcode_values(self, text: str,
+                            event: Optional[Dict[str, Any]] = None) -> str:
+        """Text from G-code (which may come from a file someone shared),
+        with the values it names filled in: {{ job.layer }},
+        {{ printer.extruder.temperature }}, {{ extruders[0].material }}.
+        Only a value by its name. Nothing that works anything out (no
+        filter, sum, call, {% if %}, {% for %} or {% set %}): that stays in
+        the text as written. So G-code can't make a template that takes
+        the printer's memory or time, whatever the template limits miss."""
+        # (pushraker's values only: printer.*, job.*... Not Jinja's own
+        # names, range or self, which would be written out as Python
+        # writes them; nor the whole of printer or printer.configfile)
+        found = [m for m in RX_GCODE_VALUE.finditer(text)
+                 if m.group(1).split(".")[0].split("[")[0] in jj.ROOTS
+                 and re.search(r"[.\[]", m.group(1))
+                 and not re.fullmatch(r"printer[.\[][\w\"' ]+\]?",
+                                      m.group(1))][:GCODE_VALUES]
+        if not found:
+            return text
+        asks = ["{{ " + m.group(1) + " }}" for m in found]
+        try:
+            ctx = await self._template_context(asks, event=event)
+        except Exception:
+            return text
+        out, at = [], 0
+        for m, ask in zip(found, asks):
+            out.append(text[at:m.start()])
+            try:
+                got = await self._render(ask, ctx)
+                # (a method's name, job.file.upper: how Python writes a
+                # function, never a value)
+                out.append(m.group(0) if got.startswith("<") and
+                           got.endswith(">") and " at 0x" in got else got)
+            except jj.TemplateError:
+                out.append(m.group(0))
+            at = m.end()
+        out.append(text[at:])
+        return "".join(out)
 
     async def _macro(self, rid: str, title: str, message: str,
                      priority: str, image: Optional[str] = None,
                      picture: Optional[str] = None,
                      source: str = "") -> None:
-        """A notification from G-code. Its title and message may hold Jinja
-        of their own (in a Klipper macro written inside {% raw %} ...
-        {% endraw %}, so Klipper passes it on): rendered here, with the same
-        values as any template. One that fails is sent as written, with
-        why. From an incoming webhook (source): plain text, never run as a
-        template (the notification's own template has them as
-        event.title and event.message)."""
+        """A notification from G-code: plain text, with the values it
+        names filled in ({{ job.layer }}; see _gcode_values). Never run
+        as a template: no {% %}, no filters, nothing set from it. From an
+        incoming webhook (source): plain text as it came (the
+        notification's own template has it as event.title and
+        event.message)."""
         # \n in a G-code message: a line break
         title, message = title.replace("\\n", " "), \
             message.replace("\\n", "\n")
-        texts = [] if source else \
-            [t for t in (title, message) if "{{" in t or "{%" in t]
+        if not source:
+            title = await self._gcode_values(title)
+            message = await self._gcode_values(message)
         sets: Dict[str, str] = {}
-        if texts:
-            try:
-                ctx = await self._template_context(texts)
-                # priority, image, topic, timezone set in it: as in any
-                # template
-                title, message, sets = await self._render_pair(
-                    title, message, ctx)
-            except jj.TemplateError as e:
-                message = self._lines(message,
-                                      f"⚠️ Template error in the G-code (sent as written): {e}")
-        sets = self._gcode_sets(sets, "macro")
         # From the API: its image choice wins; a picture it sent is the
         # camera picture
         if image:
@@ -9037,10 +9998,12 @@ class PushNotifications:
                     ch["stall_sent"] = True
                     self._chamber_send(
                         "chamber_fault", "chamber_stalled", filename,
-                        f"No rise in {CHAMBER_STALL_TIME / 60:.0f} min.",
+                        f"No rise in {format_duration(CHAMBER_STALL_TIME)}.",
                         f"Printer still waiting for {deg(T)} "
                         f"(currently {deg(temp)})…", event=dict(
                             kind="stalled", temperature=temp, target=T,
+                            stalled=tp.Duration(CHAMBER_STALL_TIME),
+                            # (kept for older templates)
                             stalled_minutes=round(CHAMBER_STALL_TIME / 60)))
         if not self._ch_device:
             return
@@ -9090,9 +10053,14 @@ class PushNotifications:
     async def _chamber_announce(self, gen: int, filename: str) -> None:
         """"Waiting for chamber temperature", once the wait has lasted
         CHAMBER_WAIT_MIN (a wait that ended sooner sends nothing)."""
+        # (this job's wait: a job cancelled in its wait and started
+        # again counts from 0 again, and the old one's announcement came
+        # early, then the new one's too)
+        mine, job = self._ch, self._job_gen
         await asyncio.sleep(CHAMBER_WAIT_MIN)
         ch = self._ch
-        if not self._job_active or ch.get("gen") != gen or \
+        if not self._job_active or ch is not mine or \
+                self._job_gen != job or ch.get("gen") != gen or \
                 ch["phase"] != "waiting":
             return
         ch["announced"] = True
@@ -9166,12 +10134,15 @@ class PushNotifications:
             return
         for ch, (was, now) in enumerate(zip(self._exist_seen, exist)):
             if was != now:
+                # (a count per toolhead: one shared, a second toolhead
+                # changing within the wait cancelled the first's report)
                 self._exist_gen += 1
+                self._exist_gens[ch] = self._exist_gen
                 self._spawn(self._filament_change(ch, now, self._exist_gen))
 
     async def _filament_change(self, ch: int, now: bool, gen: int) -> None:
         await asyncio.sleep(FILAMENT_CHANGE_SETTLE)
-        if gen != self._exist_gen:
+        if gen != self._exist_gens.get(ch, gen):
             return      # changed again meanwhile: the newer wait reports
         ptc = self._status["print_task_config"]
         exist = [bool(x) for x in (ptc.get("filament_exist") or [])]
@@ -9480,6 +10451,9 @@ class PushNotifications:
         except Exception:
             self._klipper_version = None
         self._spawn(self._discover_cameras())
+        # New supported hardware: after the plugins are sorted out (ensure),
+        # in the background (a send never holds up the start)
+        self._spawn(self._hardware_check(list(objs)))
         if first_ready:
             logging.info("[pushraker] printer: %s (drivers: %s, "
                          "extruders: %d)", self.printer.name,
@@ -9613,6 +10587,13 @@ class PushNotifications:
         self._ace_src = self._ace_sources()
         if self.printer.afc:
             self.printer.afc.seed(self._status)
+        # Each MMU's error as it stands now: what later updates are
+        # compared with (left to the first update, that update's own
+        # error was taken as the starting point and never sent)
+        self._mmu_err = {}
+        for mod in getattr(self.printer, "mmu_mods", None) or []:
+            if callable(getattr(mod, "mmu_error", None)):
+                self._track_mmu_error(mod)
         if self._hh_mod() is not None:
             # Happy Hare as it is now: what later updates are compared with
             m = self._status.get("mmu") or {}
@@ -9625,6 +10606,7 @@ class PushNotifications:
             self._hh_gate = g if g >= 0 else None
         self._exist_seen = None
         self._exist_gen += 1
+        self._exist_gens = {}
         self._track_filament_change()
         # What the dryers say now isn't news (their first reading)
         for w in self._dryers:
@@ -9744,7 +10726,10 @@ class PushNotifications:
                 done = await self.eventloop.run_in_thread(functools.partial(
                     extensions.REGISTRY.ensure, objs, self._on_printer,
                     harnesses=self._ext_harnesses()))
-                left = self._ext_missing(objs)
+                # (one running on its earlier copy works: tried again,
+                # nothing to report)
+                left = [i for i in self._ext_missing(objs)
+                        if not extensions.REGISTRY.stale(i)]
                 if n == 0 and left:
                     # Still not here a minute on (not just a slow boot)
                     self._pushraker_error(
@@ -10224,6 +11209,7 @@ class PushNotifications:
         """At the job's start: which pre-print calibrations were chosen
         (print_task_config), and so which runs to wait for."""
         self._pp_names, self._pp_pending = [], set()
+        self._pp_chosen: List[Any] = []
         self._pp_running, self._pp_sent = None, True
         self._ppw = None
         if getattr(self.printer, "generic_preprint", False) and \
@@ -10252,6 +11238,9 @@ class PushNotifications:
                 if (i >= len(which) or which[i]) and \
                         (i >= len(used) or used[i]):
                     self._pp_pending.add((flag, i))
+        # (all chosen at the start, for the ETA's allowance; pending
+        # empties as they run)
+        self._pp_chosen = sorted(self._pp_pending, key=str)
         self._pp_sent = not self._pp_names
 
     def _preprint_line(self) -> str:
@@ -10728,26 +11717,34 @@ class PushNotifications:
 
     async def _on_reconnected(self, seconds: float = 0., *_a: Any) -> None:
         """Connection lost / restored, restored: the printer answers again
-        after this pushraker couldn't reach it for `seconds`; sent when
-        that's at least reconnect_minutes (so Connection lost went)."""
+        after this pushraker couldn't reach it for `seconds`; sent only
+        when its Connection lost was sent (not for an outage under
+        reconnect_minutes, nor one whose Connection lost the hourly limit
+        held back)."""
         lost = getattr(self, "_lost_task", None)
         if lost is not None:
             lost.cancel()
             self._lost_task = None
-        if "reconnected" not in self.rows or \
+        announced = getattr(self, "_lost_announced", False)
+        self._lost_announced = False
+        if "reconnected" not in self.rows or not announced or \
                 seconds < self.reconnect_minutes * 60:
             return
         down = format_duration(seconds)
         await self._send("reconnected", self._title("reconnected"),
                          f"Unreachable for {down}.",
-                         event={"kind": "restored", "down": down,
+                         # event.down: a duration (seconds; reads "42m");
+                         # down_minutes: kept for older templates
+                         event={"kind": "restored",
+                                "down": tp.Duration(seconds),
                                 "down_minutes": int(seconds // 60),
                                 "lost_priority": self._lost_priority()})
 
     async def _on_connection_lost(self, *_a: Any) -> None:
         """The printer stopped answering (standalone): Connection lost if
         it still doesn't after reconnect_minutes."""
-        if getattr(self, "_lost_task", None) is None:
+        if getattr(self, "_lost_task", None) is None and \
+                not getattr(self, "_closed", False):
             self._lost_task = asyncio.ensure_future(self._connection_lost())
 
     async def _connection_lost(self) -> None:
@@ -10756,13 +11753,35 @@ class PushNotifications:
         self._lost_task = None
         if "reconnected" not in self.rows:
             return
+        # At most one Connection lost an hour by default (the
+        # notification's own "at most one every N minutes" if it has one):
+        # a printer that keeps dropping doesn't send one each time
+        try:
+            every = int(self._template("reconnected").get("limit") or 0) \
+                or LOST_EVERY_MINUTES
+        except (TypeError, ValueError):
+            every = LOST_EVERY_MINUTES
+        last = getattr(self, "_lost_sent_at", None)
+        if last is not None and time.time() - last < every * 60:
+            logging.info("[pushraker] Connection lost: not sent, sent %d s "
+                         "ago", int(time.time() - last))
+            return
         up = self._lost_priority()
         down = format_duration(wait)
-        await self._send("reconnected", self._title("reconnected_lost"),
-                         f"No answer for {down}.",
-                         event={"kind": "lost", "down": down,
-                                "down_minutes": int(wait // 60),
-                                "lost_priority": up})
+        # (said before the send, which can take a while: a printer that
+        # answers meanwhile gets its Connection restored)
+        self._lost_announced = True
+        sent = await self._send(
+            "reconnected", self._title("reconnected_lost"),
+            f"No answer for {down}.",
+            event={"kind": "lost", "down": tp.Duration(wait),
+                   "down_minutes": int(wait // 60), "lost_priority": up})
+        # The hour starts, and Connection restored will follow, only when
+        # it went out
+        if sent:
+            self._lost_sent_at = time.time()
+        else:
+            self._lost_announced = False
 
     def _lost_priority(self) -> str:
         """Connection lost's priority (event.lost_priority, set by its
@@ -10774,11 +11793,17 @@ class PushNotifications:
 
     def _pushraker_error(self, what: str, cause: str,
                          dest: Optional["Destination"] = None,
-                         key: Optional[str] = None) -> None:
+                         key: Optional[str] = None,
+                         mine: bool = False) -> None:
         """pushraker errors: `what` failed, `cause` why. Through the
         destinations other than `dest` (the one that failed); the same
         error (`key`: where it comes from) at most once in ERROR_EVERY,
-        shared by every printer here. On the event loop."""
+        shared by every printer here. mine: this printer's own (one of
+        its notifications or templates), so the text starts with its
+        name (the title is Pushraker's, no printer's: an error that's
+        Pushraker's alone names none). On the event loop."""
+        if mine and self.name:
+            what = f"{self.name}: {what}"
         logging.error("[pushraker] pushraker error: %s: %s", what, cause,
                       extra=REPORTED)
         if ERROR_ROW not in self.rows or _NO_ERROR_REPORT.get():
@@ -10954,6 +11979,74 @@ class PushNotifications:
                         f"You have {event['current']}.", how),
             event=event)
 
+    async def _rtsp_only(self) -> bool:
+        """Whether a camera here has only an RTSP stream (its picture
+        needs the FFmpeg plugin): what offers the plugin. A camera with
+        another way to a picture lists its RTSP stream as a choice; the
+        plugin can always be installed by hand."""
+        try:
+            env = await self._env()
+        except Exception:
+            return False
+        # (a camera with another way to a picture isn't counted: its RTSP
+        # stream is a choice, not a need)
+        return any(str((c or {}).get("snapshot") or "").lower()
+                   .startswith(("rtsp://", "rtsps://"))
+                   and not (c or {}).get("also")
+                   for c in (env.cameras or {}).values())
+
+    async def _hardware_check(self, objs: Sequence[str]) -> None:
+        """Klipper ready: hardware a plugin supports that this printer
+        didn't have before (the registry keeps what it had; a printer seen
+        for the first time is only recorded: onboarding asked about it),
+        its plugin not on here: New supported hardware detected."""
+        if not objs:
+            return          # (not read: nothing said about its hardware)
+        reg = extensions.REGISTRY
+        key = str(getattr(self, "printer_key", "printer"))
+        # A camera that's RTSP only (Moonraker's webcams): the FFmpeg
+        # plugin's "hardware" (a Bambu printer reports it itself)
+        if "rtsp_camera" not in objs and await self._rtsp_only():
+            objs = list(objs) + ["rtsp_camera"]
+
+        def look() -> Any:
+            # (checksums: off the event loop)
+            found = reg.suggestions(list(objs), self._on_printer)
+            return found, reg.hardware_new(key, [x["id"] for x in found])
+        try:
+            found, new_ids = await self.eventloop.run_in_thread(look)
+        except Exception as e:
+            logging.info("[pushraker] new hardware check: %s", e)
+            return
+        new = set(new_ids)
+        # Never one removed from this printer on purpose: standalone, off
+        # for it (removed, or not added when asked); on a printer,
+        # removed from Plugins
+        off = set(self._plugins_off()) | set(reg.hardware_declined(key))
+        todo = [x for x in found
+                if x["id"] in new and not x["installed"]
+                and x["id"] not in off]
+        if todo:
+            await self.hardware_found([x["name"] for x in todo])
+
+    async def hardware_found(self, names: List[str]) -> bool:
+        """New supported hardware detected (a System notification, its
+        text not editable): the plugins that support it, together."""
+        if "pushraker_hardware" not in self.rows:
+            return False
+        how = self._with_page("Install or add "
+                              + ("them" if len(names) > 1 else "it")
+                              + ": Pushraker › Plugins and harnesses.")
+        event = {"plugins": names, "how": how}
+        which = " and ".join([", ".join(names[:-1]), names[-1]]
+                             if len(names) > 1 else names)
+        return await self._send(
+            "pushraker_hardware", self._title("pushraker_hardware"),
+            self._lines(f"{self.name} has hardware the {which} plugin"
+                        f"{'s' if len(names) > 1 else ''} support"
+                        f"{'' if len(names) > 1 else 's'}.", how),
+            event=event)
+
     async def _plugin_updates_now(self) -> List[str]:
         """About's Check for updates: the plugins and harnesses too.
         "<name> <version>" of each with an update ([] when the list
@@ -10976,7 +12069,10 @@ class PushNotifications:
         await self.eventloop.run_in_thread(reg.check_updates)
         for u in reg.unnotified():
             if await self.plugin_update(u):
-                reg.mark_notified(u["id"], u["latest"])
+                # (off the loop: the registry's lock is held through a
+                # plugin's whole download)
+                await self.eventloop.run_in_thread(
+                    reg.mark_notified, u["id"], u["latest"])
 
     async def _ep_updates_check(self, web_request: Any) -> Dict[str, Any]:
         """Check now (the Software updates row on the page): look for
@@ -11228,8 +12324,13 @@ class PushNotifications:
                 return float(w)
         return None
 
-    @staticmethod
-    def _toolhead(channel: int) -> str:
+    def _toolhead(self, channel: int) -> str:
+        """A toolhead as the printer names it (its harness's
+        toolhead_labels: "Right nozzle"), else "Toolhead 2"."""
+        labels = tuple(getattr(getattr(self, "printer", None),
+                               "toolhead_labels", ()) or ())
+        if 0 <= channel < len(labels) and labels[channel]:
+            return str(labels[channel])
         return f"Toolhead {channel + 1}"
 
     @staticmethod
@@ -12325,6 +13426,10 @@ class PushNotifications:
         for k in ("temperature", "humidity", "minutes"):
             if info.get(k) is not None:
                 event[k] = info[k]
+        # Time left, a duration (seconds); event.minutes kept for older
+        # templates
+        if info.get("minutes") is not None:
+            event["left"] = tp.Duration(float(info["minutes"]) * 60.)
         reading = self._dryer_reading(info)
         # A dryer with one chamber (the Qidi Box's): no chamber said
         where = f"{name} chamber {chamber}" if chamber else name
@@ -12851,7 +13956,39 @@ class PushNotifications:
             logging.warning("[pushraker] spool image failed: %s", e)
             return None
 
-    async def _send_parts(
+    async def _send_parts(self, rid: str, *args: Any, **kw: Any) -> bool:
+        """_send_parts_now, within the notification's "at most one every
+        N minutes" as _send has it (these rows accepted the limit and
+        never applied it). One that sends nothing (its template said not
+        to, no destination left) doesn't use the limit up."""
+        try:
+            limit = int(self._template(rid).get("limit") or 0) \
+                if rid in self.rows else 0
+        except (TypeError, ValueError):
+            limit = 0
+        last = self._last_sent.get(rid)
+        if limit:
+            if last is not None and time.time() - last < limit * 60:
+                logging.info("[pushraker] %s: not sent, sent %d s ago "
+                             "(at most one every %d min)", rid,
+                             int(time.time() - last), limit)
+                return False
+            self._last_sent[rid] = time.time()
+        sent = False
+        self._parts_none = False
+        try:
+            sent = await self._send_parts_now(rid, *args, **kw)
+        finally:
+            # (given back only when nothing was to be sent; one
+            # destination of two failing still counts as sent)
+            if limit and not sent and self._parts_none:
+                if last is None:
+                    self._last_sent.pop(rid, None)
+                else:
+                    self._last_sent[rid] = last
+        return sent
+
+    async def _send_parts_now(
         self, rid: str,
         messages: Optional[List[Tuple[str, str, List[Dict[str, Any]]]]],
         packer: Optional[Tuple[Any, ...]] = None,
@@ -12975,6 +14112,8 @@ class PushNotifications:
                 tickets = [r[2] for r in rows_kept]
                 per_dest = [r[3] for r in rows_kept]
                 if not dests:
+                    # (nothing was to be sent: the limit isn't used up)
+                    self._parts_none = True
                     return False
             report: List[Dict[str, Any]] = []
             first = next((m[0] for m in per_dest if m), None)
@@ -13136,6 +14275,23 @@ def load_component(config: ConfigHelper) -> Any:
         raise
 
 
+def _live_key(cls: Any) -> Any:
+    """The connector's MoonrakerClient, its api_key read from Moonraker's
+    authorization component at each request (`_key_from`)."""
+    class LiveKeyClient(cls):     # type: ignore[misc, valid-type]
+        _key_from: Any = None
+
+        @property
+        def api_key(self) -> str:
+            auth = self._key_from
+            return str(getattr(auth, "api_key", "") or "") if auth else ""
+
+        @api_key.setter
+        def api_key(self, value: str) -> None:
+            pass        # (set by the connector's __init__; read live)
+    return LiveKeyClient
+
+
 def _load(config: ConfigHelper, server: Any, app_args: Dict[str, Any],
           data_path: str, guard: Any) -> Any:
     """load_component, once this start is counted."""
@@ -13162,10 +14318,13 @@ def _load(config: ConfigHelper, server: Any, app_args: Dict[str, Any],
     address = str(info.get("address") or "")
     if address in ("", "0.0.0.0", "::", "all"):
         address = "127.0.0.1"
-    # Moonraker's API key, for a Moonraker that doesn't trust 127.0.0.1
+    # Moonraker's API key, for a Moonraker that doesn't trust 127.0.0.1:
+    # read at each request, not now. Moonraker loads its real key after
+    # loading Pushraker (on some printers, e.g. the FLSUN T1), so a key
+    # copied now is a stand-in that's thrown away ("Invalid API Key")
     auth = server.lookup_component("authorization", None)
-    key = str(getattr(auth, "api_key", "") or "") if auth else ""
-    client = mr.MoonrakerClient(
-        f"http://{discover.netloc(address)}:{info.get('port') or 7125}", key)
+    client = _live_key(mr.MoonrakerClient)(
+        f"http://{discover.netloc(address)}:{info.get('port') or 7125}", "")
+    client._key_from = auth
     shim = mr.Shim("printer", client, data_path, {}, host=server)
     return PushNotifications(_HostedConfig(config, shim))

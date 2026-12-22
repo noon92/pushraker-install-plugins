@@ -67,6 +67,16 @@ class Printer:
     # figure: it changes with the macros and the calibrations chosen.
     # 0: not known.
     prep_minutes = 0
+    # Minutes each pre-print calibration chosen for the job adds to that
+    # (keyed as preprint_calibrations; one with a toolhead in
+    # preprint_codes counts once per toolhead it runs on), measured from
+    # the printer's console history (porting guide § Pre-print timings).
+    # The sum gets 10% more, rounded to the minute: an estimate ("~").
+    prep_steps: Dict[str, float] = {}
+    # Each pre-print calibration's id in templates (job.preprint.<id>),
+    # keyed as preprint_calibrations: bed_levelling, flow_calibration,
+    # input_shaping, or a new id for a calibration no other printer has
+    preprint_ids: Dict[str, str] = {}
     # The printer's model as people know it ("Snapmaker U1"), for backups'
     # "from"; empty: the profile's name stands in
     model_name = ""
@@ -94,6 +104,12 @@ class Printer:
     # The chamber temperature sensor's object name, and whether the
     # printer's own chamber wait (purifier) exists
     chamber_sensor: str = ""
+    # The toolheads as the printer itself names them, by number from 0
+    # (extruder, extruder1...): ("Right nozzle", "Left nozzle") on a Bambu
+    # Lab H2D. Shown wherever a toolhead is named, and in templates as
+    # printer.extruder1.label, extruders.current.label, extruders.labels.
+    # () : "Toolhead 1", "Toolhead 2"...
+    toolhead_labels: Tuple[str, ...] = ()
     action_preheat_chamber: Optional[int] = None
     # Power-loss recovery: where the interrupted print's record is kept
     power_loss_env_paths: Sequence[str] = ()

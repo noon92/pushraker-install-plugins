@@ -23,6 +23,7 @@ harnesses and plugins, shared).
 from __future__ import annotations
 
 import asyncio
+import collections
 import configparser
 import hashlib
 from html import escape as html_escape
@@ -36,12 +37,15 @@ import urllib.parse
 import secrets
 import shutil
 import socket
+import tempfile
+import threading
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from aiohttp import web
 
 from .. import __version__, extensions, history, lowprio, macros, selfupdate
+from .. import debuglog, resources
 from . import tailscale
 from ..extensions import download_size, harness_line, is_connector
 from .. import settings as cfgmod
@@ -108,13 +112,22 @@ _body = macros._body
 OPEN = re.compile(r"^/(login|p/[^/]+/server/pushraker/hook)$")
 HOOK = re.compile(r"^/p/[^/]+/server/pushraker/hook$")
 # Where to go after logging in: this host's own pages only
-NEXT_RE = re.compile(r"^/(p/[a-z0-9_-]+/?)?$")
+# (and the Diagnostics ready link's file, opened from a phone)
+NEXT_RE = re.compile(r"^/(p/[a-z0-9_-]+(/|/live)?|"
+                     r"api/diagnostics/file/[\w.-]+)?$")
 # Names this host answers to without being told (pushraker.conf's
 # "allowed_hosts" adds others, e.g. a reverse proxy's): another name is a
 # DNS rebinding page, not the user
 LOCAL_SUFFIXES = (".local", ".lan", ".home", ".home.arpa", ".internal")
 LOGIN_TRIES = 5            # wrong passwords in a row before logins slow
 LOGIN_SLOW_MAX = 5.0       # the longest a login is held back, seconds
+# Passwords checked at once, every address's together (each check is a
+# slow hash: many addresses can't keep every core busy); the others wait
+# their turn, and past LOGIN_CHECKS_QUEUE waiting more are refused
+LOGIN_CHECKS_MAX = 2
+LOGIN_CHECKS_QUEUE = 32
+# Wrong passwords remembered for the hourly count (the oldest go first)
+LOGIN_WRONG_KEPT = 10000
 # Wrong passwords, every address's together: more than LOGIN_ALERT within
 # LOGIN_ALERT_WINDOW send a Pushraker error, at most LOGIN_ALERT_PER_HOUR
 # an hour (LOGIN_ALERT_GAP apart), with how many there were in the past
@@ -129,6 +142,22 @@ LOGIN_QUEUE_MAX = 30.0     # an address's logins already waiting this long:
 LOGIN_ADDRESSES = 4096     # addresses remembered at most (the oldest go)
 
 
+def login_source(addr: str) -> str:
+    """Whose logins are counted together: an IPv4 address, or an IPv6
+    address's /64 (one home network: many addresses don't each get their
+    own tries)."""
+    try:
+        ip = ipaddress.ip_address(addr)
+    except ValueError:
+        return addr
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped:
+            return str(ip.ipv4_mapped)
+        if not ip.is_loopback:
+            return str(ipaddress.ip_network(f"{ip}/64", strict=False))
+    return str(ip)
+
+
 def slug(name: str) -> str:
     s = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:32]
     return s or "printer"
@@ -140,6 +169,10 @@ def hash_password(password: str, salt: Optional[str] = None) -> Dict[str, str]:
                             PBKDF2_ROUNDS).hex()
     return {"salt": salt, "hash": h}
 
+
+
+class _Stopped(Exception):
+    """A download cancelled while its log was being written."""
 
 
 class Request:
@@ -346,6 +379,10 @@ class Host:
         # first printer added (before any printer exists) has somewhere
         extensions.REGISTRY.configure(os.path.join(self.data_dir,
                                                    "extensions"))
+        # Started with --port: that's the port, at every start. The page
+        # shows it and can't change it (a port set there came back as
+        # this one at the next start)
+        self.port_fixed = bool(port)
         if port:
             self.conf["port"] = port
         self.session: Any = None
@@ -361,7 +398,9 @@ class Host:
         self._logins: Dict[str, List[float]] = {}
         # Every wrong password in the past hour, every address's together
         # (the Pushraker error), and when that error last went out
-        self._wrong_times: List[float] = []
+        self._wrong_times: Any = collections.deque(maxlen=LOGIN_WRONG_KEPT)
+        self._checking = 0      # passwords being checked or waiting
+        self._check_turn: Optional[asyncio.Semaphore] = None
         self._wrong_told = 0.0
         # The web server, so the port can move while running (run() sets
         # them; tests leave them None)
@@ -386,7 +425,17 @@ class Host:
         except FileNotFoundError:
             conf = {}
         except ValueError as e:
-            raise SystemExit(f"{self.path}: {e}")
+            # Damaged (a power cut mid-write): the copy from before the
+            # last save, rather than not starting at all
+            try:
+                with open(self.path + ".bak", encoding="utf-8") as f:
+                    conf = json.load(f)
+                log.error("[pushraker] %s is damaged (%s): started from "
+                          "the copy before the last save", self.path, e)
+            except (OSError, ValueError):
+                raise SystemExit(f"{self.path}: {e}")
+        if not isinstance(conf, dict):
+            raise SystemExit(f"{self.path}: not Pushraker's settings")
         conf.setdefault("port", PORT)
         conf.setdefault("printers", [])
         conf.setdefault("password", None)
@@ -438,6 +487,28 @@ class Host:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(self.conf, f, indent=1)
+            # On the disk before it takes the old file's place: a power
+            # cut otherwise left an empty file on some file systems, and
+            # Pushraker didn't start again
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        # The last one that worked, to fall back on (_load)
+        # (as private as the file itself: it holds the same keys)
+        try:
+            if os.path.getsize(self.path) > 2:
+                bak = self.path + ".bak"
+                with open(self.path, "rb") as src:
+                    data = src.read()
+                bfd = os.open(bak, os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                              0o600)
+                with os.fdopen(bfd, "wb") as dst:
+                    dst.write(data)
+                os.chmod(bak, 0o600)
+        except OSError:
+            pass
         os.replace(tmp, self.path)
 
     # -- the password --
@@ -504,6 +575,8 @@ class Host:
         # Plugins turned off for this printer (Plugins › Settings)
         p.component.plugins_off = lambda pid=p.id: (
             self.conf.get("plugins_off") or {}).get(pid) or ()
+        # (whose hardware is remembered: New supported hardware detected)
+        p.component.printer_key = p.id
         self.printers[p.id] = p
         p.start()
         return p
@@ -563,16 +636,21 @@ class Host:
         # by port)
         def where(u: str) -> str:
             return urllib.parse.urlsplit(u).netloc.lower()
-        same = next((x for x in self.printers.values()
-                     if where(x.conf["url"]) == where(url)), None)
+        # (the saved ones: one that couldn't start yet is saved, not
+        # running, and is started later)
+        same = next((c for c in self.conf["printers"]
+                     if where(str(c.get("url") or "")) == where(url)), None)
         if same is not None:
-            raise ValueError(f"Already added, as {same.display_name()}")
+            raise ValueError("Already added, as "
+                             f"{same.get('name') or same.get('id')}")
         if harness and not extensions.REGISTRY.manifest(harness):
             raise ValueError(f"No harness {harness!r}")
         await self.ensure_connector(name=kind or CONNECTOR)
         base = slug(name)
         pid, n = base, 2
-        while pid in self.printers:
+        taken = set(self.printers) | {c.get("id")
+                                      for c in self.conf["printers"]}
+        while pid in taken:
             pid, n = f"{base}-{n}", n + 1
         conf = {"id": pid, "name": name, "url": url,
                 "api_key": api_key.strip()}
@@ -585,6 +663,17 @@ class Host:
             # The serial number and LAN access code, as the login
             conf["connector"] = "bambu"
         self.conf["printers"].append(conf)
+        # A plugin installed before this printer was added isn't added to
+        # it: it's offered for it (its hardware seen), or put on it from
+        # the plugin's Settings (HelixScreen: by its own screen)
+        here = [x["id"] for x in extensions.REGISTRY.overview(
+                    [], on_printer=False)
+                if x["kind"] == "plugin" and x["installed"]
+                and x["id"] != "helixscreen"]
+        if here:
+            off = dict(self.conf.get("plugins_off") or {})
+            off[pid] = sorted(set(off.get(pid) or []) | set(here))
+            self.conf["plugins_off"] = off
         self.save()
         return self._add(conf)
 
@@ -657,6 +746,11 @@ class Host:
         return left
 
     async def remove_printer(self, pid: str, unhook: bool = True) -> str:
+        # (not while a save is reconnecting it: that brought it back)
+        async with self._printer_lock(pid):
+            return await self._remove_printer(pid, unhook)
+
+    async def _remove_printer(self, pid: str, unhook: bool = True) -> str:
         """A printer and its settings removed, with everything pushraker
         put on it (unhook); its harness too when no other printer uses it
         (the page said so first). Returns the harness removed, or ""."""
@@ -672,6 +766,12 @@ class Host:
         self.conf["printers"] = [c for c in self.conf["printers"]
                                  if c["id"] != pid]
         (self.conf.get("plugins_off") or {}).pop(pid, None)
+        # Saved now, before its folder goes: a failure further down (a
+        # harness that can't be removed) used to leave the printer listed
+        # with its settings gone, back at the next start with defaults
+        self.save()
+        await asyncio.get_event_loop().run_in_executor(
+            lowprio.POOL, extensions.REGISTRY.hardware_new, pid, None)
         folder = os.path.join(self.data_dir, "printers", pid)
         if os.path.isdir(folder):
             shutil.rmtree(folder, ignore_errors=True)
@@ -708,10 +808,15 @@ class Host:
         return await macros.status(p.client, p.component.printer.objects,
                                    p.model())
 
-    async def macro_install(self, p: Printer) -> Dict[str, Any]:
+    async def macro_install(self, p: Printer,
+                            restart: bool = True) -> Dict[str, Any]:
+        """The macros added; Klipper restarted so they take effect, unless
+        it prints (restart False: the caller does it later)."""
         r = await macros.install(p.client, p.component.printer.objects,
                                  p.model())
         self.record_added(p, "macros", True)
+        if restart:
+            r["restarted"] = await macros.restart_if_idle(p.client)
         return r
 
     async def macro_remove(self, p: Printer) -> Dict[str, Any]:
@@ -789,7 +894,10 @@ class Host:
         r.add_post("/logout", self.h_logout)
         r.add_get("/api/printers", self.h_printers)
         r.add_get("/api/agree", self.h_agree)
+        r.add_get("/api/logging", self.h_logging)
+        r.add_post("/api/logging", self.h_logging)
         r.add_post("/api/agree", self.h_agree)
+        r.add_post("/api/destinations/reset", self.h_destinations_reset)
         r.add_post("/api/printers", self.h_add)
         r.add_delete("/api/printers/{pid}", self.h_remove)
         r.add_post("/api/printers/{pid}/removal", self.h_removal)
@@ -805,6 +913,7 @@ class Host:
         r.add_get("/api/selfupdate", self.h_selfupdate)
         r.add_post("/api/selfupdate", self.h_selfupdate)
         r.add_post("/api/test", self.h_test)
+        r.add_post("/api/backup/read", self.h_backup_read)
         r.add_post("/api/printers/{pid}/address", self.h_address)
         r.add_post("/api/printers/{pid}/harness", self.h_harness)
         r.add_post("/api/port", self.h_port)
@@ -818,6 +927,9 @@ class Host:
         r.add_get("/api/jobs/{jid}", self.h_job)
         r.add_delete("/api/jobs/{jid}", self.h_job_cancel)
         r.add_post("/api/diagnostics", self.h_diagnostics)
+        r.add_get("/api/diagnostics/info", self.h_diagnostics_info)
+        r.add_delete("/api/diagnostics/info", self.h_diagnostics_info)
+        r.add_get("/api/diagnostics/file/{name}", self.h_diagnostics_file)
         r.add_get("/api/diagnostics/{jid}", self.h_diagnostics_file)
         r.add_get("/p/{pid}", self.h_page_redirect)
         r.add_get("/p/{pid}/", self.h_page)
@@ -832,18 +944,56 @@ class Host:
     async def _startup(self, _app: web.Application) -> None:
         import aiohttp
         self.session = aiohttp.ClientSession()
+        # (debug logging: the memory in use every 30 s)
+        debuglog.start_memory_log("standalone")
+        # A diagnostics download from before a restart: kept for the rest
+        # of its 24 hours
+        self._diag_find()
         for cid in dict.fromkeys(str(c.get("connector") or CONNECTOR)
                                  for c in self.conf["printers"]):
             try:
                 await self.ensure_connector(name=cid)
             except Exception:
                 log.exception("[pushraker] the %s connector", cid)
+        later = []
         for conf in self.conf["printers"]:
             try:
                 self._add(conf)
             except Exception:
                 log.exception("[pushraker] printer %s", conf.get("id"))
+                later.append(conf)
+        if later:
+            # (started without internet: its connector couldn't be
+            # downloaded. It stayed off the page until the next restart)
+            self._later_task = asyncio.ensure_future(self._add_later(later))
         self._update_task = asyncio.ensure_future(self._update_loop())
+
+    async def _add_later(self, confs: List[Dict[str, Any]]) -> None:
+        """The printers that couldn't be started: tried again (after 30
+        seconds, then less and less often, every 10 minutes at most)."""
+        wait = 30.
+        while confs:
+            await asyncio.sleep(wait)
+            wait = min(wait * 2, 600.)
+            for conf in list(confs):
+                if conf not in self.conf["printers"] or \
+                        conf.get("id") in self.printers:
+                    confs.remove(conf)      # removed, or added again
+                    continue
+                try:
+                    await self.ensure_connector(
+                        name=str(conf.get("connector") or CONNECTOR))
+                    if conf not in self.conf["printers"] or \
+                            conf.get("id") in self.printers:
+                        confs.remove(conf)  # (removed while that downloaded)
+                        continue
+                    self._add(conf)
+                    confs.remove(conf)
+                    log.info("[pushraker] printer %s started",
+                             conf.get("name") or conf.get("id"))
+                except Exception as e:
+                    log.info("[pushraker] printer %s: still can't start "
+                             "(%s)", conf.get("name") or conf.get("id"), e)
 
     async def _update_loop(self) -> None:
         """Check for updates automatically: a while after start, then once
@@ -885,12 +1035,16 @@ class Host:
                             key=lambda x: x.display_name().lower()):
                 comp = getattr(p, "component", None)
                 if comp is not None and await comp.plugin_update(u):
-                    reg.mark_notified(u["id"], u["latest"])
+                    await asyncio.get_event_loop().run_in_executor(
+                        lowprio.POOL, reg.mark_notified, u["id"],
+                        u["latest"])
                     break
 
     async def _cleanup(self, _app: web.Application) -> None:
         if self._update_task is not None:
             self._update_task.cancel()
+        if self.__dict__.get("_later_task") is not None:
+            self._later_task.cancel()
         for p in list(self.printers.values()):
             await p.close()
         if self.session is not None:
@@ -916,7 +1070,10 @@ class Host:
                     "message": "Refused: from another site"}}, status=403)
         if OPEN.match(request.path) or self.authorised(request):
             return await handler(request)
-        if request.path.startswith("/api/") or (
+        # (the Diagnostics ready link: opened in a phone's browser, so
+        # the login page, then the file)
+        if (request.path.startswith("/api/") and not request.path
+                .startswith("/api/diagnostics/file/")) or (
                 request.path.startswith("/p/")
                 and "/server/" in request.path):
             return web.json_response(
@@ -949,7 +1106,7 @@ class Host:
         nxt = str(request.query.get("next") or "/")
         if not NEXT_RE.match(nxt):
             nxt = "/"
-        who = request.remote or ""
+        who = login_source(request.remote or "")
         wait = self.login_wait(who)
         if wait < 0:
             return web.Response(text=LOGIN_HTML.replace(
@@ -961,7 +1118,22 @@ class Host:
         self._logins[who][0] += 1
         if wait:
             await asyncio.sleep(wait)
-        if not await self.check_password(str(form.get("password") or "")):
+        # Not more than LOGIN_CHECKS_MAX at once, from all addresses
+        if self._checking >= LOGIN_CHECKS_QUEUE:
+            return web.Response(text=LOGIN_HTML.replace(
+                "<!--err-->", "<p class=err>Too many tries: try again in "
+                "a few seconds.</p>"), content_type="text/html",
+                status=429)
+        if self._check_turn is None:
+            self._check_turn = asyncio.Semaphore(LOGIN_CHECKS_MAX)
+        self._checking += 1
+        try:
+            async with self._check_turn:
+                right = await self.check_password(
+                    str(form.get("password") or ""))
+        finally:
+            self._checking -= 1
+        if not right:
             self.wrong_password(who)
             await asyncio.sleep(1)
             return web.Response(text=LOGIN_HTML.replace(
@@ -979,8 +1151,10 @@ class Host:
         them within LOGIN_ALERT_WINDOW send a Pushraker error, at most
         LOGIN_ALERT_PER_HOUR an hour."""
         now = time.monotonic()
-        self._wrong_times = [t for t in self._wrong_times
-                             if now - t < 3600.] + [now]
+        # (the past hour's, the oldest dropped from the front)
+        while self._wrong_times and now - self._wrong_times[0] >= 3600.:
+            self._wrong_times.popleft()
+        self._wrong_times.append(now)
         recent = sum(1 for t in self._wrong_times
                      if now - t < LOGIN_ALERT_WINDOW)
         if recent <= LOGIN_ALERT or (
@@ -1052,6 +1226,13 @@ class Host:
                if m.get("kind") == "harness" and not is_connector(i)]
         return sorted(out, key=lambda h: h["name"].lower())
 
+    def _printer_lock(self, pid: str) -> asyncio.Lock:
+        """One reconnect of a printer at a time."""
+        locks = self.__dict__.setdefault("_printer_locks", {})
+        if pid not in locks:
+            locks[pid] = asyncio.Lock()
+        return locks[pid]  # type: ignore[no-any-return]
+
     async def h_harness(self, request: web.Request) -> web.Response:
         """A printer's harness changed after it was added (its General tab,
         on Save & Apply): "" detects it again; its connector stays. The
@@ -1072,14 +1253,21 @@ class Host:
                 lines: List[str] = []
                 await asyncio.get_event_loop().run_in_executor(
                     lowprio.POOL, reg.install, harness, lines)
-        if harness:
-            p.conf["harness"] = harness
-        else:
-            p.conf.pop("harness", None)
-        self.save()
-        await p.close()
-        self.printers.pop(p.id, None)
-        self._add(p.conf)
+        async with self._printer_lock(p.id):
+            # (two saves at once: the second waits, and reconnects the
+            # printer the first one left, not one already closed. Two
+            # connections to one printer sent everything twice)
+            if self.printers.get(p.id) is None:
+                raise web.HTTPNotFound(text="No such printer")  # (removed)
+            p = self.printers[p.id]
+            if harness:
+                p.conf["harness"] = harness
+            else:
+                p.conf.pop("harness", None)
+            self.save()
+            await p.close()
+            self.printers.pop(p.id, None)
+            self._add(p.conf)
         return web.json_response({"harness": harness,
                                   "line": harness_line(harness, conn)})
 
@@ -1100,12 +1288,25 @@ class Host:
             return web.json_response({"error": {"message": r.get("error") or
                                       f"No printer answers at {address}"}},
                                      status=400)
-        if r["url"] != p.conf["url"]:
-            p.conf["url"] = r["url"]
-            self.save()
-            await p.close()
-            self.printers.pop(p.id, None)
-            self._add(p.conf)
+        # (another printer answering at that address now. One that's off,
+        # its old address given to this one by the router, doesn't hold it)
+        other = next((o for o in self.printers.values()
+                      if o.id != p.id and o.conf.get("url") == r["url"]
+                      and o.summary().get("connected")), None)
+        if other is not None:
+            return web.json_response({"error": {"message": (
+                f"{other.conf.get('name') or other.id} is already at "
+                f"{address}")}}, status=400)
+        async with self._printer_lock(p.id):
+            if self.printers.get(p.id) is None:
+                raise web.HTTPNotFound(text="No such printer")  # (removed)
+            p = self.printers[p.id]
+            if r["url"] != p.conf["url"]:
+                p.conf["url"] = r["url"]
+                self.save()
+                await p.close()
+                self.printers.pop(p.id, None)
+                self._add(p.conf)
         return web.json_response({"address": scan.host_of(r["url"]),
                                   "url": r["url"]})
 
@@ -1188,6 +1389,44 @@ class Host:
                     "cap": history.cap()})
         return web.json_response(out)
 
+    async def h_backup_read(self, request: web.Request) -> web.Response:
+        """A backup file read without a printer (Restore before the first
+        printer is added): its printers, to add them first."""
+        try:
+            body = await request.json()
+            rd = cfgmod.backup_read((body or {}).get("backup"))
+        except cfgmod.ConfigError as e:
+            return web.json_response({"error": {"message": str(e)}},
+                                     status=400)
+        except Exception:
+            return web.json_response(
+                {"error": {"message": "Not a Pushraker backup"}}, status=400)
+        return web.json_response(rd)
+
+    async def h_logging(self, request: web.Request) -> web.Response:
+        """Debug logging from Pushraker's own page, before any printer is
+        added (21 Dec): the same as a printer page's (one state for the
+        whole process). GET the state; POST {debug} turns it on or off at
+        once, {mb} sets its log's maximum size."""
+        if request.method == "POST":
+            try:
+                args = await request.json()
+            except Exception:
+                args = {}
+            if not isinstance(args, dict):
+                args = {}
+            if args.get("mb") is not None:
+                try:
+                    debuglog.set_mb(args.get("mb"))
+                except ValueError as e:
+                    return web.json_response(
+                        {"error": {"message": str(e)}}, status=400)
+            if "debug" in args:
+                debuglog.set_debug(cfgmod.truthy(args.get("debug")))
+        return web.json_response({"debug": debuglog.debug,
+                                  "mb": debuglog.debug_mb,
+                                  "free_mb": debuglog.free_mb()})
+
     async def h_agree(self, request: web.Request) -> web.Response:
         """The no-warranty notice (first launch): agreed to or not, kept in
         standalone.json for this whole install."""
@@ -1228,6 +1467,7 @@ class Host:
             "port": int(self.conf.get("port") or PORT),
             "address": str(self.conf.get("address") or ""),
             "docker": in_docker(),
+            "port_fixed": self.port_fixed,
             "harnesses": self.harnesses(),
             "network": scan.network_guess(request.host or ""),
             # Where every printer's notifications go (edited on a printer's
@@ -1239,6 +1479,24 @@ class Host:
                  "off": not d["enabled"] and cfgmod.dest_ready({}, d)}
                 for d in cfgmod.DestinationStore(self.data_dir).load()],
             "version": __version__})
+
+    async def h_destinations_reset(self, request: web.Request
+                                   ) -> web.Response:
+        """Reset › Destinations: every destination gone, their tokens and
+        passwords with them, as on a new install; a printer with nothing
+        left to send to has its notifications off. Works with no printer
+        (Reset everything removes them first)."""
+        try:
+            for p in list(self.printers.values()):
+                s = p.component.settings or {}
+                if s.get("destinations") or s.get("enabled"):
+                    await p.component._save(dict(s, destinations=[],
+                                                 enabled=False))
+            cfgmod.DestinationStore(self.data_dir).save([])
+        except Exception as e:
+            return web.json_response({"error": {"message": str(e)}},
+                                     status=500)
+        return web.json_response({"reset": True})
 
     # -- long steps, followed by the page --
 
@@ -1270,9 +1528,13 @@ class Host:
 
     async def h_job_cancel(self, request: web.Request) -> web.Response:
         """A job stopped from the page (Download diagnostics › Cancel)."""
-        t = self.__dict__.get("_job_tasks", {}).get(
-            request.match_info["jid"])
-        if t is not None and not t.done():
+        jid = request.match_info["jid"]
+        t = self.__dict__.get("_job_tasks", {}).get(jid)
+        # (once: a second Cancel cut the wait for the file being written
+        # short, and the job read as failed)
+        stopping = self.__dict__.setdefault("_jobs_stopping", set())
+        if t is not None and not t.done() and jid not in stopping:
+            stopping.add(jid)
             t.cancel()
             # ...and the printer's own gathering under it, at its next step
             for p in list(self.printers.values()):
@@ -1285,14 +1547,98 @@ class Host:
                     pass
         return web.json_response({"ok": True})
 
+    # Download diagnostics (21 Dec): built on disk, in the background, kept
+    # DIAG_KEEP in the data folder's diagnostics/ for its link (the page,
+    # and the Diagnostics ready notification), then deleted; one at a time
+    DIAG_KEEP = 24 * 3600
+
+    def _diag_dir(self) -> str:
+        d = os.path.join(self.data_dir, "diagnostics")
+        os.makedirs(d, exist_ok=True)
+        return d
+
+    def diag_info(self) -> Optional[Dict[str, Any]]:
+        """The finished download: name, size, url (as a phone reaches it,
+        "" until the Pushraker address is set), path (this page's own
+        link), until (Unix time); None when there's none."""
+        f = self.__dict__.get("_diag_file")
+        if f and not os.path.isfile(f["path"]):
+            self._diag_file = f = None
+        if not f:
+            return None
+        import urllib.parse as up
+        path = "/api/diagnostics/file/" + up.quote(f["name"])
+        addr = str(self.conf.get("address") or "")
+        port = int(self.conf.get("public_port") or self.conf.get("port")
+                   or PORT)
+        return {"name": f["name"], "size": f["size"], "path": path,
+                "url": f"http://{addr}:{port}{path}" if addr else "",
+                "until": f["made"] + self.DIAG_KEEP}
+
+    def _diag_adopt(self, path: str) -> None:
+        """This file is the finished download, kept until DIAG_KEEP after
+        it was made."""
+        try:
+            made, size = os.path.getmtime(path), os.path.getsize(path)
+        except OSError:
+            return
+        self._diag_file = {"path": path, "name": os.path.basename(path),
+                           "size": size, "made": made}
+        t = self.__dict__.get("_diag_timer")
+        if t is not None:
+            t.cancel()
+        left = made + self.DIAG_KEEP - time.time()
+        if left <= 0:
+            self._diag_drop()
+            return
+        try:
+            self._diag_timer = asyncio.get_running_loop().call_later(
+                left, self._diag_drop)
+        except RuntimeError:
+            self._diag_timer = None
+
+    def _diag_drop(self) -> None:
+        """The finished download deleted (Delete, its 24 hours up, a new
+        one replacing it)."""
+        t = self.__dict__.get("_diag_timer")
+        if t is not None:
+            t.cancel()
+        self._diag_timer = None
+        f, self._diag_file = self.__dict__.get("_diag_file"), None
+        if f:
+            try:
+                os.remove(f["path"])
+            except OSError:
+                pass
+
+    def _diag_find(self) -> None:
+        """At start: a download from before a restart kept for the rest of
+        its 24 hours; older ones, and one cut short, deleted."""
+        try:
+            d = self._diag_dir()
+            names = os.listdir(d)
+        except OSError:
+            return
+        done = sorted((n for n in names if n.endswith(".zip")),
+                      key=lambda n: os.path.getmtime(os.path.join(d, n)))
+        keep = done[-1] if done else ""
+        for n in names:
+            if n != keep:
+                try:
+                    os.remove(os.path.join(d, n))
+                except OSError:
+                    pass
+        if done:
+            self._diag_adopt(os.path.join(d, done[-1]))
+
     async def h_diagnostics(self, request: web.Request) -> web.Response:
         """Pushraker › About › Download diagnostics, standalone: every
         printer's diagnostics (each made by that printer's own pushraker),
         one .zip per printer inside one .zip, so a printer's can be
-        deleted before sharing; plus this install's own summary. A job:
-        the page follows its progress and fetches the file when done."""
-        import base64
-        import io
+        deleted before sharing; plus this install's own summary. A job,
+        built on disk a piece at a time: the page can follow it or be
+        closed; when it's done the file is kept 24 hours and its link
+        sent (Diagnostics ready)."""
         import zipfile
         # One printer, or all of them (pushraker's own log either way)
         try:
@@ -1305,11 +1651,18 @@ class Host:
                     if only != "-" and (not only or p.id == only)]
         # Overall percent across the printers, and the current printer's
         # stage ("gathering", then "anonymizing")
+        # (the printers take the first 85%, this install's own memory
+        # report and log the rest: all of it when no printer is asked for)
         prog: Dict[str, Any] = {"done": 0, "total": 100,
-                                "stage": "gathering", "failed": []}
+                                "stage": "gathering", "failed": [],
+                                "share": 85 if printers else 0}
 
         async def run(say: Any) -> Any:
-            buf = io.BytesIO()
+            folder = self._diag_dir()
+            stamp = time.strftime("%Y%m%d-%H%M")
+            name = f"pushraker-diagnostics-{stamp}.zip"
+            part = os.path.join(folder, name + ".part")
+            tmp = tempfile.mkdtemp(prefix="pushraker-diag-")
             summary: Dict[str, Any] = {
                 "pushraker": __version__, "standalone": True,
                 "docker": in_docker(),
@@ -1319,111 +1672,248 @@ class Host:
                     if extensions.REGISTRY.installed(e)),
                 "printers": []}
             used = set()
-            with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
-                for i, p in enumerate(printers):
-                    name = str(p.conf.get("name") or p.id)
-                    safe = re.sub(r"[^\w .-]+", "_", name).strip() or p.id
-                    while safe in used:
-                        safe += "_"
-                    used.add(safe)
-                    entry = {"name": name, "file": "", "connected":
-                             bool(getattr(p.client, "connected", None) and
-                                  p.client.connected.is_set()),
-                             "connector": p.conf.get("connector") or
-                             p.conf.get("connection") or CONNECTOR}
-                    say(f"{name}: gathering…")
-                    prog.update(printer=name, stage="gathering", percent=0)
-                    ep = p.shim.endpoints.get("/server/pushraker/diagnostics")
-                    if ep is None or not entry["connected"]:
-                        # Offline: said, logged (in pushraker.log, gathered
-                        # last), and the others still gathered
-                        entry["error"] = "offline" if ep else "not running"
-                        err = p.client.last_error if ep else ""
-                        say(f"{name}: {entry['error']}, not gathered"
-                            + (f" ({err})" if err else ""))
-                        prog["failed"].append(
-                            f"{name}: not gathered ({err or entry['error']})")
-                        log.warning("[pushraker] diagnostics: %s: %s, not "
-                                    "gathered%s", name, entry["error"],
-                                    f" ({err})" if err else "")
-                        z.writestr(safe + " - not gathered.txt",
-                                   f"{name}: {entry['error']}"
-                                   + (f" ({err})" if err else "") + "\n")
-                        summary["printers"].append(entry)
-                        prog["done"] = int((i + 1) * 100
-                                           / max(1, len(printers)))
-                        continue
-                    handler = ep[1]
-
-                    async def watch(handler: Any = handler, i: int = i) -> None:
-                        while True:
-                            await asyncio.sleep(0.7)
-                            try:
-                                r = await handler(Request(
-                                    "POST", {"action": "progress"}))
-                                pct = int(r.get("percent") or 0)
-                                stage = str(r.get("stage") or "gathering")
-                            except Exception:
-                                pct, stage = 0, "gathering"
-                            # Each printer: gathering is its first half,
-                            # anonymizing its second
-                            part = pct / 200. + (
-                                .5 if stage == "anonymizing" else 0.)
-                            prog["stage"] = stage
-                            prog["percent"] = pct
-                            prog["printer"] = name
-                            prog["done"] = int((i + part) * 100
-                                               / max(1, len(printers)))
-                    w = asyncio.ensure_future(watch())
+            loop = asyncio.get_running_loop()
+            try:
+                with zipfile.ZipFile(part, "w", zipfile.ZIP_DEFLATED,
+                                     compresslevel=1) as z:
+                    for i, p in enumerate(printers):
+                        await self._diag_printer(z, p, i, len(printers),
+                                                 tmp, used, summary, prog,
+                                                 say)
+                    # What this install's memory is used for (every
+                    # printer's Pushraker in it)
+                    say("memory")
+                    share = prog["share"]
+                    # (the last printer's own percentage goes: the
+                    # page shows it in place of the whole)
+                    prog.pop("percent", None)
+                    prog.update(stage="gathering", printer="",
+                                done=share + (100 - share) // 10)
+                    from .. import memstat
                     try:
-                        # bundled: pushraker's own log goes in once, below
-                        d = await handler(Request("POST", {"bundled": True}))
-                        # Already compressed: stored as it is
-                        z.writestr(safe + ".zip",
-                                   base64.b64decode(d["data"]),
-                                   compress_type=zipfile.ZIP_STORED)
-                        entry["file"] = safe + ".zip"
-                        say(f"{name}: {d['size'] / 1048576:.1f} MB")
+                        mem = await loop.run_in_executor(
+                            None, memstat.census,
+                            memstat.components_of(self.printers.values()),
+                            40, asyncio.all_tasks())
                     except Exception as e:
-                        entry["error"] = str(e) or type(e).__name__
-                        z.writestr(safe + " - failed.txt",
-                                   f"{name}: diagnostics failed: "
-                                   f"{entry['error']}\n")
-                        say(f"{name}: failed: {entry['error']}")
-                        prog["failed"].append(
-                            f"{name}: not gathered ({entry['error']})")
-                        log.warning("[pushraker] diagnostics: %s: failed: %s",
-                                    name, entry["error"])
-                    finally:
-                        w.cancel()
-                    summary["printers"].append(entry)
-                    prog["done"] = int((i + 1) * 100 / max(1, len(printers)))
-                z.writestr("pushraker.json", json.dumps(summary, indent=2))
-                # This install's own log, last: it holds how this download
-                # went (a printer offline, a failure)
-                say("pushraker's own log")
-                # (off the event loop: a debug log is many MB to scrub)
-                await asyncio.get_running_loop().run_in_executor(
-                    None, hostlog.write_to, z)
-            stamp = time.strftime("%Y%m%d-%H%M")
-            return {"name": f"pushraker-diagnostics-{stamp}.zip",
-                    "data": buf.getvalue()}
+                        mem = {"error": str(e)}
+                    z.writestr("memory.json", json.dumps(mem, indent=1,
+                                                          default=str))
+                    z.writestr("pushraker.json", json.dumps(summary,
+                                                            indent=2))
+                    # This install's own log, last: it holds how this
+                    # download went (a printer offline, a failure); off
+                    # the event loop, a piece at a time
+                    say("pushraker's own log")
+                    base = prog["done"]
+
+                    stop = threading.Event()
+
+                    def moved(done: int, total: int) -> None:
+                        # (from another thread: plain numbers only)
+                        if stop.is_set():
+                            raise _Stopped()
+                        prog["stage"] = "anonymizing"
+                        prog["done"] = base + int(
+                            (99 - base) * done / max(1, total))
+                    writing = loop.run_in_executor(
+                        None, lambda: hostlog.write_to(z, moved=moved))
+                    try:
+                        await asyncio.shield(writing)
+                    except asyncio.CancelledError:
+                        # Cancelled: the thread stops at its next piece,
+                        # and the .zip closes only once it has (closing
+                        # under it raised, and the job read as failed)
+                        stop.set()
+                        try:
+                            await writing
+                        except BaseException:
+                            pass
+                        raise
+            except BaseException:
+                try:
+                    os.remove(part)
+                except OSError:
+                    pass
+                raise
+            finally:
+                shutil.rmtree(tmp, ignore_errors=True)
+            self._diag_drop()
+            final = os.path.join(folder, name)
+            os.replace(part, final)
+            self._diag_adopt(final)
+            # What the printers' zips used goes back to the system
+            await loop.run_in_executor(None, resources.trim)
+            info = self.diag_info()
+            await self._diag_notify(info)
+            return info
+        # One at a time: a second request (another tab, a double click)
+        # follows the one already running instead of gathering it all
+        # again (each printer's Pushraker refuses a second meanwhile, so it
+        # came out as \"failed: Diagnostics are already being gathered\")
+        running, was = self.__dict__.get("_diag_job") or ("", "")
+        if running and running in self.__dict__.get("_jobs_stopping", ()):
+            # Cancelled, still stopping (a piece of the log, a printer's
+            # file being stored): waited for, then a new one starts
+            # (until the job says it's done: its task lives on, to keep
+            # the result for a while)
+            for _ in range(240):
+                if running not in self.jobs or self.jobs[running]["done"]:
+                    break
+                await asyncio.sleep(0.5)
+            # (another request may have started one meanwhile)
+            running, was = self.__dict__.get("_diag_job") or ("", "")
+        if running and running in self.jobs \
+                and not self.jobs[running]["done"]:
+            if was == only:
+                return web.json_response({"job": running})
+            return web.json_response({"error": {
+                "message": "Diagnostics are already being gathered: try "
+                           "again when they're done"}}, status=409)
+        # (a new one replaces the last when it's ready, not as it starts:
+        # cancelled, the one that was there stays for its 24 hours)
         jid = self._job(run)
         self.jobs[jid]["progress"] = prog
+        self._diag_job = (jid, only)
         return web.json_response({"job": jid})
 
-    async def h_diagnostics_file(self, request: web.Request
+    async def _diag_printer(self, z: Any, p: Any, i: int, n: int, tmp: str,
+                            used: Set[str], summary: Dict[str, Any],
+                            prog: Dict[str, Any], say: Any) -> None:
+        """One printer's diagnostics, made by its own Pushraker into a file,
+        then stored in the download as <its name>.zip (already
+        compressed); or why not, as a .txt."""
+        import zipfile
+        name = str(p.conf.get("name") or p.id)
+        safe = re.sub(r"[^\w .-]+", "_", name).strip() or p.id
+        while safe in used:
+            safe += "_"
+        used.add(safe)
+        entry = {"name": name, "file": "", "connected":
+                 bool(getattr(p.client, "connected", None) and
+                      p.client.connected.is_set()),
+                 "connector": p.conf.get("connector") or
+                 p.conf.get("connection") or CONNECTOR}
+        say(f"{name}: gathering…")
+        prog.update(printer=name, stage="gathering", percent=0)
+        comp = getattr(p, "component", None)
+        if comp is None or not entry["connected"]:
+            # Offline: said, logged (in pushraker.log, gathered last), and
+            # the others still gathered
+            entry["error"] = "offline" if comp is not None else "not running"
+            err = p.client.last_error if comp is not None else ""
+            say(f"{name}: {entry['error']}, not gathered"
+                + (f" ({err})" if err else ""))
+            prog["failed"].append(
+                f"{name}: not gathered ({err or entry['error']})")
+            log.warning("[pushraker] diagnostics: %s: %s, not gathered%s",
+                        name, entry["error"], f" ({err})" if err else "")
+            z.writestr(safe + " - not gathered.txt",
+                       f"{name}: {entry['error']}"
+                       + (f" ({err})" if err else "") + "\n")
+            summary["printers"].append(entry)
+            prog["done"] = int((i + 1) * prog["share"] / max(1, n))
+            return
+
+        async def watch() -> None:
+            while True:
+                await asyncio.sleep(0.7)
+                pct = int(getattr(comp, "_diag_percent", 0) or 0)
+                stage = str(getattr(comp, "_diag_stage", "") or "gathering")
+                # Each printer: gathering is its first half, anonymizing
+                # its second
+                part = pct / 200. + (.5 if stage == "anonymizing" else 0.)
+                prog.update(stage=stage, percent=pct, printer=name,
+                            done=int((i + part) * prog["share"]
+                                     / max(1, n)))
+        w = asyncio.ensure_future(watch())
+        inner = os.path.join(tmp, f"printer{i}.zip")
+        try:
+            # bundled: pushraker's own log goes in once, at the end
+            await comp.diag_to_file(inner, "", True)
+            size = os.path.getsize(inner)
+            # (waited for even when cancelled: the .zip can't be closed
+            # under a write, and the job then read as failed)
+            storing = asyncio.get_running_loop().run_in_executor(
+                None, lambda: z.write(inner, safe + ".zip",
+                                      compress_type=zipfile.ZIP_STORED))
+            try:
+                await asyncio.shield(storing)
+            except asyncio.CancelledError:
+                try:
+                    await storing
+                except BaseException:
+                    pass
+                raise
+            entry["file"] = safe + ".zip"
+            say(f"{name}: {size / 1048576:.1f} MB")
+        except Exception as e:
+            entry["error"] = str(getattr(e, "message", "") or e) \
+                or type(e).__name__
+            z.writestr(safe + " - failed.txt",
+                       f"{name}: diagnostics failed: {entry['error']}\n")
+            say(f"{name}: failed: {entry['error']}")
+            prog["failed"].append(f"{name}: not gathered ({entry['error']})")
+            log.warning("[pushraker] diagnostics: %s: failed: %s", name,
+                        entry["error"])
+        finally:
+            w.cancel()
+            try:
+                os.remove(inner)
+            except OSError:
+                pass
+        summary["printers"].append(entry)
+        prog["done"] = int((i + 1) * prog["share"] / max(1, n))
+
+    async def _diag_notify(self, info: Optional[Dict[str, Any]]) -> None:
+        """Diagnostics ready, sent once for the install (by the first
+        printer whose Pushraker is running: system notifications go
+        through a printer's)."""
+        for p in sorted(self.printers.values(),
+                        key=lambda x: x.display_name().lower()):
+            comp = getattr(p, "component", None)
+            if comp is None:
+                continue
+            try:
+                await comp.diagnostics_ready(info, (info or {}).get("url")
+                                             or "")
+            except Exception as e:
+                log.info("[pushraker] diagnostics ready: %s", e)
+            return
+
+    async def h_diagnostics_info(self, request: web.Request
                                  ) -> web.Response:
-        """The finished diagnostics .zip of a job, once."""
-        job = self.jobs.get(request.match_info["jid"])
-        res = job.get("result") if job else None
-        if not job or not job["done"] or not isinstance(res, dict) \
-                or "data" not in res:
+        """GET: the finished download (or null); DELETE: it, now."""
+        if request.method == "DELETE":
+            self._diag_drop()
+        # (job: one being gathered now, whoever started it: any tab
+        # follows it and can cancel it)
+        running, _ = self.__dict__.get("_diag_job") or ("", "")
+        if not (running and running in self.jobs
+                and not self.jobs[running]["done"]) or \
+                running in self.__dict__.get("_jobs_stopping", ()):
+            # (none, or one being cancelled: nothing to follow)
+            running = ""
+        return web.json_response({"file": self.diag_info(), "job": running})
+
+    async def h_diagnostics_file(self, request: web.Request
+                                 ) -> web.StreamResponse:
+        """The finished download, from disk (its link, for 24 hours); or an
+        older page's job's file."""
+        f = self.__dict__.get("_diag_file")
+        want = request.match_info.get("name") or ""
+        if not want:
+            # /api/diagnostics/<job>: an older page fetching its job's file
+            job = self.jobs.get(request.match_info.get("jid", ""))
+            res = job.get("result") if job else None
+            want = str((res or {}).get("name") or "") \
+                if isinstance(res, dict) else ""
+        if not f or not want or f["name"] != want \
+                or not os.path.isfile(f["path"]):
             raise web.HTTPNotFound()
-        data = res.pop("data")
-        return web.Response(body=data, content_type="application/zip",
-                            headers={"Content-Disposition":
-                                     f'attachment; filename="{res["name"]}"'})
+        return web.FileResponse(f["path"], headers={
+            "Content-Type": "application/zip",
+            "Content-Disposition": f'attachment; filename="{f["name"]}"'})
 
     async def h_job(self, request: web.Request) -> web.Response:
         job = self.jobs.get(request.match_info["jid"])
@@ -1479,6 +1969,19 @@ class Host:
         r = await scan.probe(self.session, address, headers)
         if r.get("login") and headers:
             r["error"] = "The API key was refused"
+        if r.get("found") and not r.get("login") and r.get("url"):
+            # Onboarding asks before the printer is added: whether its
+            # screen has HelixScreen (the plugins: probe's "plugins")
+            # (only when no Pushraker's settings are there yet: the
+            # printer's own Pushraker, another install's, or by hand)
+            r["helixscreen"] = await scan.has_folder(
+                self.session, r["url"], "config/helixscreen", headers) \
+                and not await scan.has_folder(
+                    self.session, r["url"],
+                    "config/helixscreen/plugins/pushraker", headers)
+            # Its macros already there (paxx's U1 firmware): not asked
+            r["macros_present"] = await scan.macros_present(
+                self.session, r["url"], headers)
         return web.json_response(r)
 
     async def h_scan(self, request: web.Request) -> web.Response:
@@ -1599,8 +2102,10 @@ class Host:
                 lines: List[str] = []
                 await loop.run_in_executor(lowprio.POOL, reg.install,
                                            harness, lines)
+                # ("Installed <harness>": the Harness line below says it)
                 for line in lines:
-                    say(line)
+                    if not line.startswith("Installed "):
+                        say(line)
             lines = []
             await loop.run_in_executor(
                 lowprio.POOL,
@@ -1686,37 +2191,81 @@ class Host:
                                 f"{st['compare']} ones (replace them from "
                                 "its General tab)")
                         else:
-                            await self.macro_install(p)
+                            await self.macro_install(p, restart=False)
                             item["macros"] = "installed"
-                            say("Macros added (they take effect when the "
-                                "printer restarts)")
+                            say("Macros added")
                     except Exception as e:
                         item["macros"] = "failed: " + (str(e) or
                                                        type(e).__name__)
                         say("Macros not added: " + item["macros"][8:])
-                # Hardware it has whose plugin isn't installed: offered on
-                # the page next (never installed unasked)
-                item["plugins"] = await self._suggest(p)
-                for x in item["plugins"]:
-                    say(f"Found hardware for the {x['name']} plugin")
+                # Onboarding's other answers (asked before it was added)
+                await self._onboard(p, b, say, item)
+                if item["macros"] == "installed":
+                    # Last: Klipper restarted, the macros in effect
+                    try:
+                        say("Restarting Klipper" if await
+                            macros.restart_if_idle(p.client) else
+                            "Macros take effect when Klipper restarts")
+                    except Exception as e:
+                        say(f"!! Klipper not restarted: {e}")
                 report.append(item)
             return report
         return web.json_response({"job": self._job(run)})
 
-    async def _suggest(self, p: Printer) -> List[Dict[str, str]]:
-        """Plugins for hardware a newly added printer has (once its
-        objects are known: waited for a few seconds)."""
-        for _ in range(20):
-            objs = list(getattr(p.component.printer, "objects", []) or [])
-            if objs:
-                break
-            await asyncio.sleep(.5)
-        else:
-            return []
-        try:
-            return extensions.REGISTRY.suggested(objs, False)
-        except Exception:
-            return []
+    async def _onboard(self, p: Printer, b: Dict[str, Any], say: Any,
+                       item: Dict[str, Any]) -> None:
+        """A printer just added: the plugins and HelixScreen the user said
+        yes to before it was added (onboarding, docs/design.md), in its
+        part of the console. Never anything not asked for."""
+        reg = extensions.REGISTRY
+        loop = asyncio.get_event_loop()
+        item["errors"] = []
+        for ext_id in [str(i) for i in b.get("plugins") or []]:
+            man = reg.catalog.get(ext_id) or {}
+            if man.get("kind") != "plugin" or ext_id == "helixscreen":
+                continue
+            name = str(man.get("name") or ext_id)
+            try:
+                if reg.installed(ext_id):
+                    self._plugin_on(ext_id, p.id)
+                    say(f"{name}: added to {p.display_name()}")
+                    continue
+                say(f"Downloading the {name} plugin{download_size(ext_id)}…")
+                lines: List[str] = []
+                await loop.run_in_executor(lowprio.POOL, reg.install,
+                                           ext_id, lines)
+                for line in lines:
+                    say(line)
+                self._plugin_off_everywhere(ext_id, [p.id])
+                say(f"{name}: installed, added to {p.display_name()}")
+            except Exception as e:
+                item["errors"].append(f"{name}: {e}")
+                say(f"!! {name}: {e}")
+        if b.get("plugins") and not p.component._busy():
+            # The plugins it has now, at once (no Klipper restart)
+            try:
+                await p.component._repick()
+            except Exception as e:
+                log.info("[pushraker] %s: plugins: %s", p.display_name(), e)
+        elif b.get("plugins"):
+            say("The plugins take effect when the print is over")
+        if b.get("helixscreen"):
+            try:
+                await p.component._ep_screen(Request("POST",
+                                                     {"action": "add"}))
+                say("HelixScreen: Pushraker's settings added to its screen")
+            except Exception as e:
+                msg = getattr(e, "message", None) or e
+                item["errors"].append(f"HelixScreen: {msg}")
+                say(f"!! HelixScreen: {msg}")
+
+    def _plugin_on(self, ext_id: str, pid: str) -> None:
+        """An installed plugin added to one more printer; the others as
+        they are."""
+        off = dict(self.conf.get("plugins_off") or {})
+        off[pid] = [i for i in off.get(pid) or [] if i != ext_id]
+        self.conf["plugins_off"] = off
+        self.save()
 
     async def h_port(self, request: web.Request) -> web.Response:
         body = await request.json()
@@ -1728,6 +2277,10 @@ class Host:
             return web.json_response({"error": {"message": "In Docker, the "
                                       "port is set by the docker run "
                                       "command's -p"}}, status=400)
+        if self.port_fixed:
+            return web.json_response({"error": {"message": (
+                "The port is set by --port in the command that starts "
+                "Pushraker")}}, status=400)
         if not 1024 <= port <= 65535:
             return web.json_response({"error": {"message": "A port from "
                                       "1024 to 65535"}}, status=400)
@@ -1844,6 +2397,9 @@ class Host:
         """A plugin just installed: on no printer yet (Settings › Install
         puts it on the ones the user picks). but: the printers (by id or
         name) Pushraker offered it for, where it's on from the start."""
+        # One for every printer (FFmpeg): never off for any
+        if (extensions.REGISTRY.manifest(ext_id) or {}).get("global"):
+            return
         on = {str(x) for x in but or ()}
         off = dict(self.conf.get("plugins_off") or {})
         for pid, p in self.printers.items():
@@ -1932,6 +2488,37 @@ class Host:
                             if p.harness() == ext_id)})
         return sorted(out, key=lambda x: x["name"].lower())
 
+    async def _screens_follow(self, why: str, lines: List[str],
+                              pids: Optional[List[str]] = None) -> None:
+        """The HelixScreen plugin's part on each connected printer's
+        screen, where it was added, follows the plugin: updated or removed
+        with it (component.screen_follow). pids: only these printers."""
+        for pid, p in sorted(self.printers.items(),
+                             key=lambda x: x[1].display_name().lower()):
+            if pids is not None and pid not in pids:
+                continue
+            if not (getattr(p.client, "connected", None)
+                    and p.client.connected.is_set()):
+                lines.append(f"!! {p.display_name()}: offline, "
+                             "HelixScreen not changed")
+                continue
+            await p.component.screen_follow(why, lines)
+
+    async def _forget_plugin(self, ext_id: str, pids: List[str]) -> None:
+        """A plugin uninstalled, or taken off these printers: its data on
+        each goes (the Web UI link typed in its Settings)."""
+        for pid in pids:
+            p = self.printers.get(pid)
+            if p is None:
+                continue
+            links = (p.component.settings or {}).get("plugin_links") or {}
+            if ext_id in links:
+                try:
+                    await p.component.set_plugin_link(ext_id, "")
+                except Exception:
+                    logging.exception("[pushraker] %s: %s's link not "
+                                      "cleared", pid, ext_id)
+
     def plugins(self, screens: Optional[Dict[str, Dict[str, Any]]] = None
                 ) -> List[Dict[str, Any]]:
         """The Pushraker tab's Plugins: the official plugins and every
@@ -1957,6 +2544,10 @@ class Host:
                     each.append({"id": p.id, "name": p.display_name(),
                                  "fits": bool(sc.get("helixscreen")),
                                  "on": bool(sc.get("added")),
+                                 # Pushraker's settings there, not this
+                                 # install's (its own, another's, by hand)
+                                 "taken": bool(sc.get("other")
+                                               or sc.get("by_hand")),
                                  # What's on its screen ("": unknown),
                                  # and whether that's older than the
                                  # plugin here
@@ -1969,7 +2560,14 @@ class Host:
                     or p.harness() == x["id"]
                 each.append({"id": p.id, "name": p.display_name(),
                              "fits": fits,
-                             "on": x["id"] not in (off.get(p.id) or ())})
+                             "on": x["id"] not in (off.get(p.id) or ()),
+                             # Its web page on this printer (Settings ›
+                             # Web UI): {"default", "typed"}, or none
+                             "link": p.component.plugin_links().get(
+                                 x["id"]) or None})
+            # One for every printer (FFmpeg): no printers to choose
+            if man.get("global"):
+                each = []
             each.sort(key=lambda e: e["name"].lower())
             users = [e["name"] for e in each if e["fits"] and e["on"]]
             out.append({"id": x["id"], "name": x["name"],
@@ -1982,6 +2580,13 @@ class Host:
                         "docs": x.get("docs") or "",
                         # " (62 KB)": for "Downloading the … plugin"
                         "size": download_size(x["id"]),
+                        # "2.0 MB": next to the version offered
+                        "size_text": extensions.size_text(x["id"]),
+                        "global": bool(man.get("global")),
+                        "options": x.get("options") or [],
+                        "build": extensions.build_name(
+                            extensions.build_key())
+                        if man.get("builds") is not None else "",
                         "type": x.get("type") or "",
                         "version": x.get("version") or "",
                         # A newer version (Check for updates): {latest,
@@ -2012,9 +2617,13 @@ class Host:
             loop = asyncio.get_event_loop()
             if action == "banner":
                 cur = body.get("current")
-                return web.json_response({"closed": reg.banner(
-                    cur if isinstance(cur, list) else [],
-                    bool(body.get("close")))})
+                # (off the loop: the registry's lock is held through a
+                # plugin's whole download)
+                return web.json_response({
+                    "closed": await loop.run_in_executor(
+                        lowprio.POOL, reg.banner,
+                        cur if isinstance(cur, list) else [],
+                        bool(body.get("close")))})
             try:
                 ext_id = str(body.get("id") or "")
                 if action in ("install", "remove", "printers", "repo",
@@ -2036,13 +2645,9 @@ class Host:
                         # Already here, offered for one more printer: on
                         # for it too, the others as they are
                         on = {str(x) for x in offered}
-                        off = dict(self.conf.get("plugins_off") or {})
                         for pid, p in self.printers.items():
                             if pid in on or str(p.display_name()) in on:
-                                off[pid] = [i for i in off.get(pid) or []
-                                            if i != ext_id]
-                        self.conf["plugins_off"] = off
-                        self.save()
+                                self._plugin_on(ext_id, pid)
                     elif is_plugin:
                         # On no printer until the user installs it on one
                         # (its Settings), but the ones it was offered for
@@ -2053,8 +2658,23 @@ class Host:
                         raise RuntimeError(f"Not installed: {ext_id}")
                     shown = str((reg.manifest(ext_id) or {}).get("name")
                                 or ext_id)
+                    if ext_id == "helixscreen":
+                        # Its part on each printer's screen goes with it
+                        await self._screens_follow("remove", lines)
                     await loop.run_in_executor(lowprio.POOL, reg.remove,
                                                ext_id)
+                    # Its data goes with it: each printer's typed Web UI
+                    # link and its on/off choices
+                    await self._forget_plugin(ext_id, list(self.printers))
+                    off = dict(self.conf.get("plugins_off") or {})
+                    for pid in list(off):
+                        ids = [i for i in off[pid] or [] if i != ext_id]
+                        if ids:
+                            off[pid] = ids
+                        else:
+                            off.pop(pid)
+                    self.conf["plugins_off"] = off
+                    self.save()
                     done = f"Removed {shown}"
                 elif action == "check":
                     ups = await loop.run_in_executor(
@@ -2065,8 +2685,32 @@ class Host:
                     self._not_printing(ext_id)
                     await loop.run_in_executor(lowprio.POOL, reg.update,
                                                ext_id, lines)
+                    if ext_id == "helixscreen":
+                        await self._screens_follow("update", lines)
+                elif action == "link":
+                    # Settings › Web UI: one printer's link to the plugin's
+                    # page, typed or back to the default
+                    p = self.printers.get(str(body.get("printer") or ""))
+                    if p is None:
+                        raise RuntimeError("No such printer")
+                    try:
+                        await p.component.set_plugin_link(
+                            ext_id, str(body.get("url") or ""))
+                    except cfgmod.ConfigError as e:
+                        raise RuntimeError(str(e))
+                    done = f"{p.display_name()}: link " + (
+                        "set" if body.get("url") else "back to the default")
+                elif action == "option":
+                    # Settings › one of the plugin's own settings
+                    await loop.run_in_executor(
+                        lowprio.POOL, reg.set_option, ext_id,
+                        str(body.get("key") or ""), body.get("value"))
+                    done = str((reg.manifest(ext_id) or {}).get("name")
+                               or ext_id) + ": setting saved"
                 elif action == "auto":
-                    reg.set_auto(ext_id, bool(body.get("on")))
+                    await loop.run_in_executor(
+                        lowprio.POOL, reg.set_auto, ext_id,
+                        bool(body.get("on")))
                     done = str((reg.manifest(ext_id) or {}).get("name")
                                or ext_id) + ": automatic update check " \
                         + ("on" if body.get("on") else "off")
@@ -2135,12 +2779,16 @@ class Host:
                     name = str(man.get("name") or ext_id)
                     for i in body.get("install") or []:
                         if i in self.printers and i in was:
-                            lines.append(f"{name}: installed on "
+                            lines.append(f"{name}: added to "
                                          f"{self.printers[i].display_name()}")
                     for i in body.get("uninstall") or []:
                         if i in self.printers and i not in was:
-                            lines.append(f"{name}: uninstalled from "
+                            lines.append(f"{name}: removed from "
                                          f"{self.printers[i].display_name()}")
+                    # Off a printer: its data there goes (the typed link)
+                    await self._forget_plugin(
+                        ext_id, [str(i) for i in body.get("uninstall") or []
+                                 if i in self.printers])
                     done = "" if lines else f"{name}: no change"
                 elif action == "repo":
                     got = await loop.run_in_executor(
@@ -2179,6 +2827,8 @@ class Host:
                     await loop.run_in_executor(lowprio.POOL, reg.remove,
                                                ext_id)
                     lines.append(f"{name}: back to Pushraker's release")
+                    if ext_id == "helixscreen" and reg.installed(ext_id):
+                        await self._screens_follow("update", lines)
                 elif action in ("version", "release"):
                     self._not_printing(ext_id)
                     if action == "version":
@@ -2189,6 +2839,8 @@ class Host:
                     else:
                         await loop.run_in_executor(
                             lowprio.POOL, reg.release, ext_id, lines)
+                    if ext_id == "helixscreen":
+                        await self._screens_follow("update", lines)
                 else:
                     raise RuntimeError("Unknown action")
             except extensions.Replaces as e:
@@ -2204,7 +2856,7 @@ class Host:
                     return web.json_response({"versions": [],
                                               "error": str(e)})
                 error = str(e) or type(e).__name__
-            if not error and action not in ("check", "auto"):
+            if not error and action not in ("check", "auto", "link", "option"):
                 # At once, on every printer that's connected
                 for p in list(self.printers.values()):
                     try:
@@ -2215,6 +2867,7 @@ class Host:
         return web.json_response({"plugins": self.plugins(
             await self.screens()), "done": done,
                                   "harness_list": self.harness_list(),
+                                  "harness_other": extensions.REGISTRY.harnesses_other(),
                                   # A third-party one with an official
                                   # one's id: the page asks first
                                   "replaces": replaces,
@@ -2226,8 +2879,11 @@ class Host:
                                   "error": error})
 
     async def h_restart(self, request: web.Request) -> web.Response:
-        """FIRMWARE_RESTART, when the user presses it (the macros take
-        effect then); refused while printing."""
+        """Klipper restarted when the user presses it (the macros take
+        effect then); refused while printing. RESTART (the config
+        reloaded), not FIRMWARE_RESTART: that resets the MCUs too, more
+        than macros need, and on the Creality Hi it left Klipper in
+        shutdown twice (\"mcu 'mcu': Serial connection closed\", 21 Dec)."""
         p = self._printer(request)
         try:
             st = await p.client.call("printer.objects.query", {
@@ -2237,7 +2893,7 @@ class Host:
             if state in ("printing", "paused"):
                 return web.json_response({"error": {
                     "message": "Not while printing"}}, status=409)
-            await p.client.call("printer.firmware_restart")
+            await p.client.call("printer.restart")
         except Exception as e:
             return web.json_response({"error": {"message": str(e)}},
                                      status=502)
@@ -2533,11 +3189,20 @@ class Host:
                if getattr(p, "component", None) is not None):
             return web.json_response({"error": {
                 "message": "Not while printing"}}, status=409)
+        # One update at a time (two tabs, a double click: two installs
+        # ran side by side, and the first to end restarted Pushraker
+        # under the other)
+        if self.__dict__.get("_updating"):
+            return web.json_response({"error": {
+                "message": "An update is already running"}}, status=409)
+        self._updating = True
         try:
             await selfupdate.pip_install(new)
         except Exception as e:
+            self._updating = False
             return web.json_response({"error": {"message": str(e)}},
                                      status=502)
+        # (left set: Pushraker restarts in a second)
         asyncio.get_event_loop().call_later(1., selfupdate.restart_self)
         return web.json_response({"version": new, "restarting": True})
 
@@ -2715,6 +3380,8 @@ def in_docker() -> bool:
 
 def run(data_dir: str, port: Optional[int] = None,
         bind: str = "0.0.0.0") -> None:
+    # glibc keeping less freed memory (resources.lean_malloc)
+    resources.lean_malloc()
     hostlog.setup(data_dir)
     host = Host(data_dir, port)
     host.save()
@@ -2788,6 +3455,14 @@ _HOME_MODALS = INDEX_HTML[INDEX_HTML.index("<!--modals-->"):
                           INDEX_HTML.index("<!--/modals-->")]
 _s = INDEX_HTML.rindex("<script>")
 _HOME_SCRIPT = INDEX_HTML[_s:INDEX_HTML.index("</script>", _s) + 9]
+# Onboarding's script (the printer page's one copy), for the home page
+# shown on its own (no printers yet: Restore adds them)
+_ONBOARD = _page[_page.index("<!--onboard-->"):
+                 _page.index("<!--/onboard-->") + len("<!--/onboard-->")]
+INDEX_HTML = INDEX_HTML[:_s] + _ONBOARD + "\n" + INDEX_HTML[_s:]
 INDEX_HTML = INDEX_HTML.replace("<!--icon-->", ICON_LINK, 1).replace(
     "<!--styles: the printer settings page's own, put in by the host (one "
     "look everywhere, docs/design.md)-->", _STYLE, 1)
+# The printer page's text isn't needed again here (2.4 MB: each printer's
+# page is read by its component, component._ep_page)
+del _page, _STYLE, _ONBOARD

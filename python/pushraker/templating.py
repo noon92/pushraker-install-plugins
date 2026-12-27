@@ -30,6 +30,8 @@ import datetime
 import re
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from . import i18n
+
 NA = "n/a"
 # {object.field}, {object with space.field.sub}, {job.filament2.name|fmt}
 RX_TOKEN = re.compile(r"\{([A-Za-z_][^{}|]*?)(?:\|([^{}|]*))?\}")
@@ -327,7 +329,7 @@ def _format_options(value: Any, fraction: bool = False
                 tuple)) else fmt_value(names[0], f), "fmt": f}
                for f in NAME_FORMATS]
         if isinstance(value, (list, tuple)):
-            out.append({"label": "one per line", "fmt": "line"})
+            out.append({"label": i18n.t("srv.tree.per_line"), "fmt": "line"})
         return out
     if isinstance(value, (list, tuple)) and any(
             isinstance(v, float) for v in value) and all(
@@ -336,10 +338,10 @@ def _format_options(value: Any, fraction: bool = False
                  fmt_value([round(v, int(f)) if f and v is not None else v
                             for v in value], ""), "fmt": f}
                 for f in (("pct", "2") if fraction else ("", "0", "1"))] + \
-            [{"label": "one per line", "fmt": "line"}]
+            [{"label": i18n.t("srv.tree.per_line"), "fmt": "line"}]
     if isinstance(value, (list, tuple)):
         return [{"label": "a, b, c", "fmt": ""},
-                {"label": "one per line", "fmt": "line"}]
+                {"label": i18n.t("srv.tree.per_line"), "fmt": "line"}]
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return []
     if fraction:
@@ -427,26 +429,32 @@ def node(name: str, hint: str = "", info: str = "",
     return out
 
 
+def said(text: str) -> str:
+    """A hint or info of the tables below, in Pushraker's language: they
+    hold their texts' keys (i18n.py)."""
+    return i18n.t(text) if text.startswith("srv.") else text
+
+
 # Klipper's own fields of the object types the picker knows: (field, hint,
 # info, the value is a 0-1 fraction)
 HEATER_FIELDS = [
-    ("temperature", "now", "", False),
-    ("target", "set", "0 when off.", False),
-    ("power", "heater power", "", True)]
+    ("temperature", "srv.tree.field.now", "", False),
+    ("target", "srv.tree.field.set", "", False),
+    ("power", "srv.tree.field.power", "", True)]
 EXTRUDER_FIELDS = [
-    ("temperature", "nozzle, now", "", False),
-    ("target", "nozzle, set", "0 when off.", False),
-    ("power", "heater power", "", True),
+    ("temperature", "srv.tree.field.nozzle_now", "", False),
+    ("target", "srv.tree.field.nozzle_set", "", False),
+    ("power", "srv.tree.field.power", "", True),
     ("nozzle_diameter", "mm", "", False)]
 # Values whose decimals aren't a choice (a 0.4 nozzle is never "0")
 NO_FORMATS = {"nozzle_diameter"}
 # Temperatures: the picker offers °C after their decimals
 DEGREE_FIELDS = {"temperature", "target", "nozzle_temperature",
                  "bed_temperature"}
-SENSOR_FIELDS = [("temperature", "now", "", False)]
+SENSOR_FIELDS = [("temperature", "srv.tree.field.now", "", False)]
 FAN_FIELDS = [
     ("speed", "", "", True),
-    ("rpm", "", "Fans with a tachometer only.", False)]
+    ("rpm", "", "", False)]
 THERMAL_TYPES = {"heater_bed": HEATER_FIELDS, "heater_generic": HEATER_FIELDS,
                  "temperature_sensor": SENSOR_FIELDS,
                  "temperature_host": SENSOR_FIELDS,
@@ -454,15 +462,11 @@ THERMAL_TYPES = {"heater_bed": HEATER_FIELDS, "heater_generic": HEATER_FIELDS,
 FAN_TYPES = {"fan": FAN_FIELDS, "fan_generic": FAN_FIELDS,
              "heater_fan": FAN_FIELDS, "controller_fan": FAN_FIELDS,
              "temperature_fan": FAN_FIELDS + [
-                 ("temperature", "now", "", False),
-                 ("target", "set", "", False)]}
-GENERIC_HINTS = {"heater_bed": "heated bed", "fan": "part cooling fan",
-                 "temperature_host": "host computer"}
-FIELD_INFO = {
-    "filament_detected": "yes / no.",
-    "enabled": "Sensor switched on: yes / no.",
-    "value": "0-1 (1 = fully on).",
-}
+                 ("temperature", "srv.tree.field.now", "", False),
+                 ("target", "srv.tree.field.set", "", False)]}
+GENERIC_HINTS = {"heater_bed": "srv.tree.object.bed",
+                 "fan": "srv.tree.object.fan",
+                 "temperature_host": "srv.tree.object.host"}
 # Klipper's and Moonraker's internals: never offered (typing a token for
 # one still works)
 HIDDEN = {
@@ -506,7 +510,7 @@ def fields_tree(obj: str, values: Dict[str, Any], prefix: str = "",
                 if kids:
                     out.append(node(k, children=kids))
         elif isinstance(v, (int, float, str, bool)):
-            out.append(node(k, info=FIELD_INFO.get(k, ""),
+            out.append(node(k,
                             token=f"{obj}.{path}",
                             formats=format_options(v)))
     return out
@@ -517,7 +521,9 @@ def fields_tree(obj: str, values: Dict[str, Any], prefix: str = "",
 # Orca/Bambu/Snapmaker Orca and PrusaSlicer write their settings as
 # "; key = value" lines at the end of the file; per-filament values are
 # separated by ";" (strings) or "," (numbers)
-RX_SETTING = re.compile(rb"^; *([a-z_0-9]+) *= *(.*?)\s*$", re.M)
+# (the value to the line's end, trimmed after: trimmed in the expression, a
+# line with many spaces in it took minutes)
+RX_SETTING = re.compile(rb"^; *([a-z_0-9]+) *= *(.*)$", re.M)
 # Orca's bed type names (curr_bed_type) -> the plate temperature setting
 BED_TYPES = {
     "cool plate": "cool_plate_temp", "cool plate (supertack)":
@@ -527,7 +533,7 @@ BED_TYPES = {
 }
 
 
-RX_USED = re.compile(rb"^; *(filament used \[(?:g|mm)\]) *= *(.*?)\s*$", re.M)
+RX_USED = re.compile(rb"^; *(filament used \[(?:g|mm)\]) *= *(.*)$", re.M)
 
 
 def slicer_settings(tail: bytes) -> Dict[str, str]:
@@ -535,10 +541,12 @@ def slicer_settings(tail: bytes) -> Dict[str, str]:
     slicer's per-filament usage ("filament used [g]", "[mm]")."""
     out: Dict[str, str] = {}
     for m in RX_USED.finditer(tail or b""):
-        out[m.group(1).decode()] = m.group(2).decode("utf-8", "replace")
+        out[m.group(1).decode()] = \
+            m.group(2).rstrip().decode("utf-8", "replace")
     for m in RX_SETTING.finditer(tail or b""):
         try:
-            out[m.group(1).decode()] = m.group(2).decode("utf-8", "replace")
+            out[m.group(1).decode()] = \
+                m.group(2).rstrip().decode("utf-8", "replace")
         except Exception:
             continue
     return out

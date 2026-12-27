@@ -32,9 +32,9 @@ import shutil
 import sys
 from typing import List, Optional
 
-from . import __version__
+from . import __version__, putback
 from . import settings as cfgmod
-from . import sidebar
+from . import sidebar, wholefile
 from . import webpage
 
 SHIM_NAME = "pushraker.py"
@@ -52,15 +52,61 @@ HELIX_MARKER = ".installed-by-pushraker"
 KLIPPER_INCLUDE = "pushraker.cfg"
 # printer.cfg includes it by a pattern (macros.INCLUDE): Klipper skips a
 # pattern that matches nothing, so a missing file never stops Klipper
-KLIPPER_INCLUDE_AS = "pushraker.cf[g]"
+KLIPPER_INCLUDE_AS = "pushraker.cf?"
+# Earlier includes, replaced: the plain name (before 0.5), and one that
+# Klipper on Python 3.9 or older skipped (macros.OLD_INCLUDE)
+KLIPPER_INCLUDE_OLD = (KLIPPER_INCLUDE, "pushraker.cf[g]")
+# ...but the plain name stays where it is, and is the one added, on a
+# printer whose own saving of the configuration opens a pattern as a
+# file's name (macros.INCLUDE_PLAIN: a Creality Hi or K2, where every
+# print started from Fluidd then ends). Such a printer's printer.cfg has
+# one of these
+KLIPPER_PLAIN_SIGNS = ("include box.cfg", "box", "filament_rack")
 SHIM = '''# pushraker: Moonraker loads components from this folder; this file hands
 # over to the installed package. Written by `python -m pushraker install`.
+# To remove Pushraker: docs/guide.md#removing-by-hand in
+# https://github.com/noon92/pushraker
+# While an update is being tried, the version before is in BEFORE, and is
+# put back when the new one doesn't work (pushraker/putback.py).
+import logging
+import os
 import sys
 for _p in {paths!r}:
     if _p and _p not in sys.path:
         sys.path.append(_p)
-from pushraker.component import load_component  # noqa: E402,F401
+BEFORE = {before!r}
+
+
+def installed(config):
+    try:
+        from pushraker.component import load_component as load
+    except Exception as e:
+        e.pushraker_import = True
+        raise
+    return load(config)
+
+
+def load_component(config):
+    way = {{"__name__": "pushraker_putback",
+           "__file__": os.path.join(BEFORE, "putback.py")}}
+    try:
+        if os.path.isfile(way["__file__"]):
+            with open(way["__file__"], encoding="utf-8") as f:
+                exec(compile(f.read(), way["__file__"], "exec"), way)
+    except Exception as e:
+        logging.warning("[pushraker] update: %s", e)
+        way = {{}}
+    if "load" in way:
+        return way["load"](config, installed)
+    return installed(config)
 '''
+
+
+def shim_text(paths: List[str]) -> str:
+    """Moonraker's file for this package."""
+    return SHIM.format(paths=list(paths), before=os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        putback.FOLDER))
 
 
 def home(sub: str) -> str:
@@ -118,7 +164,8 @@ def parse(argv: List[str]) -> argparse.Namespace:
                         "<file><SUFFIX> before their first change (an "
                         "existing copy is kept)")
     p.add_argument("--purge", action="store_true",
-                   help="uninstall: also remove pushraker.conf and the secrets")
+                   help="uninstall: also remove pushraker.conf, the secrets, "
+                        "the history, the plugins and the logs")
     p.add_argument("--helixscreen-dir", default=None,
                    help="HelixScreen's folder in Moonraker's config "
                    "(default: <data-dir>/config/helixscreen): uninstall "
@@ -147,9 +194,10 @@ def parse(argv: List[str]) -> argparse.Namespace:
 
 
 def write(path: str, text: str, mode: int = 0o644,
-          owner: str = "") -> bool:
+          owner: str = "", copy: bool = False) -> bool:
     """Write if different; returns whether it changed. Files take the
-    owner of their directory unless --owner says otherwise."""
+    owner of their directory unless --owner says otherwise. Whole or not
+    at all (wholefile.NotWritten); copy: one from before is kept."""
     try:
         with open(path, encoding="utf-8", errors="surrogateescape") as f:
             if f.read() == text:
@@ -157,7 +205,6 @@ def write(path: str, text: str, mode: int = 0o644,
     except OSError:
         pass
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
     # A file that's there keeps its own permissions (a printer.cfg made
     # private stays private)
     # (only where the caller asked for nothing special)
@@ -166,20 +213,10 @@ def write(path: str, text: str, mode: int = 0o644,
             mode = os.stat(path).st_mode & 0o777
     except OSError:
         pass
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
     # Bytes that aren't UTF-8 (read_lines) go back as they were
-    with os.fdopen(fd, "w", encoding="utf-8",
-                   errors="surrogateescape") as f:
-        f.write(text)
-        # (on the disk before it replaces printer.cfg or moonraker.conf)
-        f.flush()
-        try:
-            os.fsync(f.fileno())
-        except OSError:
-            pass
-    os.chmod(tmp, mode)
-    chown(tmp, owner, os.path.dirname(path))
-    os.replace(tmp, path)
+    wholefile.put_here(
+        path, text.encode("utf-8", "surrogateescape"), mode, copy,
+        lambda new: chown(new, owner, os.path.dirname(path)))
     return True
 
 
@@ -204,7 +241,9 @@ def backup(path: str, suffix: str) -> None:
     """A copy of a file about to change, once: an earlier copy is the
     original, never overwritten."""
     if suffix and os.path.isfile(path) and not os.path.exists(path + suffix):
-        shutil.copy2(path, path + suffix)
+        with open(path, "rb") as f:
+            wholefile.put_here(path + suffix, f.read(),
+                               ready=lambda new: shutil.copystat(path, new))
         print(f"Backed up {path} to {path + suffix}")
 
 
@@ -247,7 +286,8 @@ def is_header(line: str, section: str) -> bool:
         f"[{section}]".lower().replace(" ", "")
 
 
-def ensure_section(conf: str, section: str, text: str, owner: str) -> bool:
+def ensure_section(conf: str, section: str, text: str, owner: str,
+                   copy: bool = False) -> bool:
     """Add a section to a config file if it has none: before Klipper's
     SAVE_CONFIG block when there is one (Klipper refuses anything after
     that header and drops the saved calibration), else at the end."""
@@ -264,10 +304,11 @@ def ensure_section(conf: str, section: str, text: str, owner: str) -> bool:
         before += "\n"
     after = "".join(lines[at:])
     return write(conf, before + block + ("\n" + after if after else ""),
-                 owner=owner)
+                 owner=owner, copy=copy)
 
 
-def drop_section(conf: str, section: str, owner: str) -> bool:
+def drop_section(conf: str, section: str, owner: str,
+                 copy: bool = False) -> bool:
     """Remove a section from a config file: an [include ...] is its one
     line; anything else runs to the next header or Klipper's SAVE_CONFIG
     block."""
@@ -292,7 +333,71 @@ def drop_section(conf: str, section: str, owner: str) -> bool:
     text = "".join(out)
     if text == "".join(lines):
         return False
-    return write(conf, text, owner=owner)
+    return write(conf, text, owner=owner, copy=copy)
+
+
+def klipper_include_as(printer_cfg: str) -> str:
+    """The name printer.cfg includes the macros by. One that works and is
+    there already is kept (the plain name was put there for a Creality, by
+    Pushraker on the printer, or by an install before 0.5): of the two,
+    the plain one on a Creality. None there: the plain name on a Creality
+    (KLIPPER_PLAIN_SIGNS), else the pattern."""
+    lines = read_lines(printer_cfg)
+    plain = any(is_header(ln, sign) for ln in lines
+                for sign in KLIPPER_PLAIN_SIGNS)
+    forms = (KLIPPER_INCLUDE, KLIPPER_INCLUDE_AS) if plain \
+        else (KLIPPER_INCLUDE_AS, KLIPPER_INCLUDE)
+    for form in forms:
+        if any(is_header(ln, f"include {form}") for ln in lines):
+            return form
+    return forms[0]
+
+
+def include_macros(printer_cfg: str, owner: str) -> bool:
+    """printer.cfg includes the macros once, by klipper_include_as; the
+    other forms go. True: the file was written."""
+    name = klipper_include_as(printer_cfg)
+    wrote = False
+    for other in (KLIPPER_INCLUDE_AS,) + KLIPPER_INCLUDE_OLD:
+        if other != name and drop_section(
+                printer_cfg, f"include {other}", owner, copy=True):
+            wrote = True
+    return ensure_section(printer_cfg, f"include {name}",
+                          f"[include {name}]\n", owner, copy=True) or wrote
+
+
+def plain_includes(p: dict, owner: str) -> bool:
+    """Uninstall, on a Creality (KLIPPER_PLAIN_SIGNS): what stays included
+    is so by its plain name. A pattern ends its prints, and no Pushraker is
+    there any more to put it right (macros.includes_plain). The wrappers'
+    goes when their file isn't there: Klipper wouldn't start."""
+    from . import macros as _macros
+    lines = read_lines(p["printer_cfg"])
+    if not any(is_header(ln, sign) for ln in lines
+               for sign in KLIPPER_PLAIN_SIGNS):
+        return False
+    wraps = os.path.join(os.path.dirname(p["klipper_include"]),
+                         _macros.WRAP_FILE)
+    new = {_macros.INCLUDE: _macros.INCLUDE_PLAIN + "\n",
+           _macros.WRAP_INCLUDE: _macros.WRAP_INCLUDE_PLAIN + "\n"
+           if os.path.isfile(wraps) else ""}
+    text = "".join(new.get(ln.strip(), ln) for ln in lines)
+    return text != "".join(lines) and write(
+        p["printer_cfg"], text, owner=owner, copy=True)
+
+
+def others_here(a: argparse.Namespace, conf: str) -> List[str]:
+    """The moonraker.conf of other printers on this computer (their data
+    folders lie side by side) that have [pushraker]: they can load it
+    through the same file in one Moonraker's components folder."""
+    import glob
+    data = os.path.abspath(a.data_dir)
+    return [c for c in sorted(glob.glob(os.path.join(
+        glob.escape(os.path.dirname(data)), "*", "config",
+        "moonraker.conf")))
+        if os.path.realpath(c) != os.path.realpath(conf)
+        and os.access(c, os.R_OK)
+        and any(is_header(ln, SECTION) for ln in read_lines(c))]
 
 
 def macro_file() -> str:
@@ -354,16 +459,120 @@ def helix_uninstall(a: argparse.Namespace) -> Optional[str]:
     return target
 
 
+# At the top of [pushraker] in moonraker.conf: how to take everything off
+# the printer without Pushraker's own uninstall
+BY_HAND = """\
+#
+# To remove Pushraker from this printer: run the command that installed it
+# again with --uninstall --purge after it (installed with pip: python -m
+# pushraker uninstall --purge). By hand, while nothing is printing (while
+# another printer of this computer has Pushraker too, without 3 and 7):
+#   1. The macros, if there is a pushraker.cfg beside printer.cfg: the top
+#      of that file says how, with Mainsail's link and HelixScreen's page.
+#   2. Delete this section, up to the next line in square brackets.
+#   3. Delete pushraker.py in Moonraker's folder components (moonraker/
+#      moonraker/components or moonraker/components).
+#   4. Restart Moonraker. (Before the next steps: as it stops, Pushraker
+#      still writes a file.)
+#   5. Beside this file, and in the folder config of printer_data, delete
+#      every file whose name begins with pushraker or ends in
+#      .bak-pushraker, and moonraker.conf.pushraker- with a date after it.
+#   6. In the folder printer_data, and in its folder logs, delete everything
+#      whose name begins with pushraker.
+#   7. Delete the folder pushraker-install. Installed with pip: run pip
+#      uninstall pushraker, with the pip of Moonraker's Python, and delete
+#      the folder pushraker.before in its site-packages, if there is one.
+#   8. If there is a pushraker-page.conf in /etc/nginx: delete it, and
+#      restart nginx.
+# More: %s
+#"""
+
+
+OURS = "# pushraker (python -m pushraker install); settings are in " \
+    "pushraker.conf"
+
+
+def by_hand() -> List[str]:
+    from .extensions import DOCS_MAIN
+    return (BY_HAND % (DOCS_MAIN + "docs/guide.md#removing-by-hand")
+            ).splitlines()
+
+
+def add_by_hand(conf: str, owner: str) -> bool:
+    """A [pushraker] section that a version before 0.5.0b3 wrote gets the
+    steps to remove Pushraker too. Nothing else in it changes, and one that
+    somebody else wrote (a firmware, an owner) stays as it is."""
+    try:
+        # (its line ends as they are)
+        with open(conf, encoding="utf-8", errors="surrogateescape",
+                  newline="") as f:
+            lines = f.read().splitlines(True)
+    except FileNotFoundError:
+        return False
+    at, inside = -1, False
+    for i, ln in enumerate(lines):
+        if header(ln):
+            inside = is_header(ln, SECTION)
+        elif inside and "To remove Pushraker" in ln:
+            return False
+        elif inside and ln.strip() == OURS:
+            at = i + 1
+    if at < 0:
+        return False
+    end = "\r\n" if lines[at - 1].endswith("\r\n") else "\n"
+    lines[at - 1] = lines[at - 1].rstrip("\r\n") + end
+    return write(conf, "".join(
+        lines[:at] + [ln + end for ln in by_hand()] + lines[at:]),
+        owner=owner, copy=True)
+
+
 def section_text(a: argparse.Namespace) -> str:
+    # (Moonraker takes a # or ; after a space for a comment, unless there's
+    # a backslash before it)
+    name = re.sub(r"(^| )([#;])", r"\1\\\2",
+                  cfgmod.clean_name(a.name) or "Printer")
     lines = [f"[{SECTION}]",
-             "# pushraker (python -m pushraker install); settings are in "
-             "pushraker.conf",
-             f"name: {a.name}"]
+             OURS,
+             *by_hand(),
+             f"name: {name}"]
     if a.error_index_url:
         lines.append(f"error_index_url: {a.error_index_url}")
     if getattr(a, "harness", ""):
         lines.append(f"harness: {a.harness}")
     return "\n".join(lines) + "\n"
+
+
+# Why the macros on the printer stay as they are (macros.left_alone)
+MACROS_STAY = {
+    "removed": "left as it is: the macros were removed on Pushraker's page, "
+               "where they can be added again.",
+    "edited": "left as it is: edited, or newer than this Pushraker's.",
+    "off": "left as it is: Keep macros up to date is off."}
+
+
+def macros_stay(p: dict, ours: str, before: bool) -> str:
+    """Why the printer's macros aren't written over ("": they are). before:
+    Pushraker was set up here already. Macros its owner edited are never
+    replaced. What was chosen on the page (Remove macros, Keep macros up to
+    date off) stays, unless Pushraker is new here or install.py was told
+    to add them (--klipper)."""
+    from . import macros as _macros
+    try:
+        with open(p["klipper_include"], encoding="utf-8",
+                  errors="surrogateescape") as f:
+            theirs = f.read()
+    except OSError:
+        return ""
+    asked = not before or bool(os.environ.get("PUSHRAKER_INSTALLER"))
+    keep_up = True
+    if not asked:
+        try:
+            keep_up = bool(not p["store"].exists()
+                           or p["store"].now().get("macros_update", True))
+        except OSError:
+            pass
+    why = _macros.left_alone(theirs, ours, keep_up)
+    return "" if asked and why == "removed" else why
 
 
 def cmd_install(a: argparse.Namespace) -> int:
@@ -379,7 +588,11 @@ def cmd_install(a: argparse.Namespace) -> int:
               f"{os.path.dirname(p['shim'])} (--moonraker-dir, "
               f"--components-dir)")
         return 1
-    if write(p["shim"], SHIM.format(paths=list(a.site_packages)),
+    # Set up already: an update, or the FLSUN T1's look at each boot
+    before = os.path.isfile(p["shim"]) or any(
+        is_header(ln, SECTION) for ln in read_lines(
+            p["moonraker_include"] or p["moonraker_conf"]))
+    if write(p["shim"], shim_text(a.site_packages),
              owner=a.owner):
         changed.append(p["shim"])
     # 0.1.x's names: the old shim and section would load the component a
@@ -401,23 +614,23 @@ def cmd_install(a: argparse.Namespace) -> int:
             changed.append(p["moonraker_include"])
     else:
         if ensure_section(p["moonraker_conf"], SECTION, section_text(a),
-                          a.owner):
+                          a.owner) or \
+                add_by_hand(p["moonraker_conf"], a.owner):
             changed.append(p["moonraker_conf"])
     if not a.no_klipper:
         with open(macro_file()) as f:
             macros = f.read()
-        if write(p["klipper_include"], macros, owner=a.owner):
+        why = macros_stay(p, macros, before)
+        if why in MACROS_STAY:
+            print(f"{p['klipper_include']}: {MACROS_STAY[why]}")
+        if not why and write(p["klipper_include"], macros, owner=a.owner):
             changed.append(p["klipper_include"])
         if not a.klipper_include_dir:
-            if not any(is_header(ln, f"include {KLIPPER_INCLUDE_AS}")
+            name = klipper_include_as(p["printer_cfg"])
+            if not any(is_header(ln, f"include {name}")
                        for ln in read_lines(p["printer_cfg"])):
                 backup(p["printer_cfg"], a.backup)
-            # The plain include from before 0.5: the pattern instead
-            drop_section(p["printer_cfg"], f"include {KLIPPER_INCLUDE}",
-                         a.owner)
-            if ensure_section(p["printer_cfg"],
-                              f"include {KLIPPER_INCLUDE_AS}",
-                              f"[include {KLIPPER_INCLUDE_AS}]\n", a.owner):
+            if include_macros(p["printer_cfg"], a.owner):
                 changed.append(p["printer_cfg"])
     store = p["store"]
     if not store.exists():
@@ -456,6 +669,11 @@ def cmd_install(a: argparse.Namespace) -> int:
         print(f"Updated: {path}")
     if not changed:
         print("Already installed; nothing changed.")
+    if p["klipper_include"] in changed:
+        print("For pictures before the print head parks, Pushraker "
+              "writes pushraker_wrap.conf once Klipper is ready: a picture "
+              "is then taken at the start of PRINT_END and CANCEL_PRINT. "
+              "Your own macros are not edited.")
     # install.py restarts Moonraker itself and says what to open
     if not os.environ.get("PUSHRAKER_INSTALLER"):
         print(f"Pushraker {__version__} is set up. Restart Moonraker"
@@ -464,12 +682,41 @@ def cmd_install(a: argparse.Namespace) -> int:
     return 0
 
 
+def remove_data(data_dir: str) -> List[str]:
+    """What Pushraker kept for this printer besides its settings: the
+    history, pictures, plugins (the folder pushraker) and its logs."""
+    gone, logs = [], os.path.join(data_dir, "logs")
+    folder = os.path.join(data_dir, "pushraker")
+    if os.path.isdir(folder) and not os.path.islink(folder):
+        shutil.rmtree(folder, ignore_errors=True)
+        if not os.path.isdir(folder):
+            gone.append(folder)
+    try:
+        names = sorted(os.listdir(logs))
+    except OSError:
+        names = []
+    return gone + [os.path.join(logs, n) for n in names
+                   if re.fullmatch(r"pushraker\.log(\.\d+)?", n)
+                   and remove(os.path.join(logs, n))]
+
+
 def cmd_uninstall(a: argparse.Namespace) -> int:
     p = places(a)
     removed = []
-    for path in (p["shim"], p["old_shim"], p["moonraker_include"]):
+    # (install.py sees to it itself: its take_out)
+    keep = [] if os.environ.get("PUSHRAKER_INSTALLER") else \
+        others_here(a, p["moonraker_conf"])
+    if keep and os.path.isfile(p["shim"]):
+        print(f"Kept {p['shim']}: another printer here has Pushraker too ("
+              + ", ".join(keep) + ").")
+    for path in ("" if keep else p["shim"], p["old_shim"],
+                 p["moonraker_include"]):
         if path and remove(path):
             removed.append(path)
+    # (an update that waits for Moonraker's restart, or is being tried)
+    if not keep:
+        putback.discard(os.path.join(os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__))), putback.FOLDER))
     # The Klipper macros: left as do-nothing stand-ins (macros.STUB), still
     # included, so a PRINT_END that still calls them keeps working
     stubbed = False
@@ -477,9 +724,18 @@ def cmd_uninstall(a: argparse.Namespace) -> int:
         from . import macros as _macros
         write(p["klipper_include"], _macros.STUB, owner=a.owner)
         stubbed = True
+        # (the wrappers go with them: PRINT_END and CANCEL_PRINT are the
+        # printer's own again when Klipper restarts)
+        wraps = os.path.join(os.path.dirname(p["klipper_include"]),
+                             _macros.WRAP_FILE)
+        if os.path.isfile(wraps):
+            write(wraps, _macros.WRAP_NONE, owner=a.owner)
         print(f"Left do-nothing stand-ins in {p['klipper_include']}: "
-              "take the _PRINT_END_NTFY and _CANCEL_PRINT_NTFY lines out of "
-              "your macros, then delete it and its [include].")
+              "take the _PUSHRAKER_PRINT_END, _PUSHRAKER_CANCEL_PRINT and "
+              "_PUSHRAKER_PAUSE_REASON lines (_PRINT_END_NTFY, "
+              "_CANCEL_PRINT_NTFY and _NTFY_PAUSE_REASON in older "
+              "versions) out of your macros, then delete it and its "
+              "[include].")
     if not p["moonraker_include"]:
         for section in (SECTION, OLD_SECTION):
             if any(is_header(ln, section)
@@ -488,14 +744,13 @@ def cmd_uninstall(a: argparse.Namespace) -> int:
             if drop_section(p["moonraker_conf"], section, a.owner):
                 removed.append(f"[{section}] in {p['moonraker_conf']}")
     if stubbed and not a.klipper_include_dir:
-        # The stand-ins stay included, by the pattern
-        drop_section(p["printer_cfg"], f"include {KLIPPER_INCLUDE}", a.owner)
-        ensure_section(p["printer_cfg"], f"include {KLIPPER_INCLUDE_AS}",
-                       f"[include {KLIPPER_INCLUDE_AS}]\n", a.owner)
+        # The stand-ins stay included, as they were (klipper_include_as)
+        include_macros(p["printer_cfg"], a.owner)
+        plain_includes(p, a.owner)
     else:
-        for inc in (KLIPPER_INCLUDE_AS, KLIPPER_INCLUDE):
+        for inc in (KLIPPER_INCLUDE_AS,) + KLIPPER_INCLUDE_OLD:
             if not a.klipper_include_dir and drop_section(
-                    p["printer_cfg"], f"include {inc}", a.owner):
+                    p["printer_cfg"], f"include {inc}", a.owner, copy=True):
                 removed.append(f"[include {inc}] in {p['printer_cfg']}")
     # Mainsail's sidebar link (sidebar.py)
     try:
@@ -512,9 +767,19 @@ def cmd_uninstall(a: argparse.Namespace) -> int:
     except (webpage.PageError, OSError) as e:
         print(f"WARNING: settings page server: {e}")
     if a.purge:
-        for path in (p["store"].settings_path, p["store"].secrets_path):
+        # (and the copies kept beside them: one holds tokens)
+        from . import extensions as ex
+        for path in [p["store"].settings_path, p["store"].secrets_path,
+                     # (a plugin's access token)
+                     os.path.join(a.data_dir, "pushraker", "extensions",
+                                  ex.SECRETS_FILE),
+                     *p["store"].copies()]:
             if remove(path):
                 removed.append(path)
+        # (install.py does this once Moonraker has restarted: until then
+        # Pushraker still writes there)
+        if not os.environ.get("PUSHRAKER_INSTALLER"):
+            removed += remove_data(a.data_dir)
     for path in removed:
         print(f"Removed {path}")
     if not removed:
@@ -613,10 +878,13 @@ def cmd_standalone(argv: List[str]) -> int:
     p.add_argument("--bind", default="0.0.0.0",
                    help="the address to listen on (default every one)")
     a = p.parse_args(argv)
+    # In Docker: as the data folder's owner, not as root (owner.py)
+    from .standalone import owner
+    owner.become(a.data, a.port)
     try:
         from .standalone import host
     except ImportError as e:
-        print(f"Standalone needs aiohttp: pip install "
+        print(f"Standalone needs aiohttp: {sys.executable} -m pip install "
               f"\"pushraker[standalone]\" ({e})", file=sys.stderr)
         return 1
     host.run(a.data, a.port or None, a.bind)
@@ -630,8 +898,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     if argv[:1] == ["standalone"]:
         return cmd_standalone(argv[1:])
     a = parse(argv)
-    return {"install": cmd_install, "uninstall": cmd_uninstall,
-            "status": cmd_status}[a.command](a)
+    try:
+        return {"install": cmd_install, "uninstall": cmd_uninstall,
+                "status": cmd_status}[a.command](a)
+    except wholefile.NotWritten as e:
+        # (stderr: the FLSUN T1's sync.sh shows only that when it fails)
+        print(f"ERROR: {e}.", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

@@ -16,20 +16,37 @@ import logging
 import os
 import secrets
 import urllib.parse
-from typing import Any, Awaitable, Callable, Dict, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 # Talking to Moonraker: on Tornado, everywhere (Moonraker's own library, so
 # on every printer; standalone installs it). One client, one code path.
 from . import tornado_http as web_client
+from .words import T, in_english
 
 from pushraker import __version__
+
+try:
+    from pushraker.lowprio import run as _in_thread
+except (ImportError, AttributeError):
+    # (a Pushraker from before its low-priority threads)
+    async def _in_thread(fn: Callable[..., Any], *args: Any) -> Any:
+        return await asyncio.get_event_loop().run_in_executor(
+            None, fn, *args)
 
 log = logging.getLogger(__name__)
 
 Handler = Callable[..., Awaitable[None]]
+# (Klipper's whole configuration is under 1 MB, a long history a few)
+MESSAGE_MAX = 16 * 1024 * 1024
 RECONNECT = (1, 2, 5, 10, 30)      # seconds between tries, the last repeats
 REQUEST_TIMEOUT = 30.
+# Asking what answers at the address who it is: no answer by then, and
+# the connection goes on without
+WHO_TIMEOUT = 3.
 CONNECT_TIMEOUT = 20.
+# What Moonraker sent that waits its turn (characters): with more, the
+# connection is closed and made again, rather than memory filled
+WAITING_MAX = 32 * 1024 * 1024
 
 
 class RpcError(Exception):
@@ -44,6 +61,12 @@ class NotConnected(RpcError):
 
 
 AGENT = "pushraker"
+# Its name taken at Moonraker: tried again after these, then another name
+AGENT_WAITS = (1., 2., 3.)
+
+
+class NameTaken(Exception):
+    """The saved name is another connection's just now."""
 
 
 class MoonrakerClient:
@@ -68,6 +91,11 @@ class MoonrakerClient:
         # printer's own pushraker and any standalone ones never clash and
         # other programs (HelixScreen) can be pointed at one of them
         self.agent = agent or AGENT
+        # The name this install is known by (kept by the host; the
+        # HelixScreen plugin on a printer calls it, and what Pushraker
+        # put on a printer is marked with it). `agent` is the one in use:
+        # another only for as long as a connection needs it
+        self.saved_agent = self.agent
         # (A session passed in from elsewhere isn't Tornado's: its own)
         self._session = session if isinstance(
             session, web_client.ClientSession) else None
@@ -95,10 +123,18 @@ class MoonrakerClient:
         # Called after each (re)connection, before notifications flow
         self.on_connect: Optional[Callable[[], Awaitable[None]]] = None
         self.on_disconnect: Optional[Callable[[], Awaitable[None]]] = None
+        # Standalone: who answers at the address (pushraker.standalone.
+        # identity's Identity; None: not asked)
+        self.identity: Any = None
+        self._who_again = False
+        # Why it's refused: another printer answers there. Nothing is
+        # asked of that one, and no key is sent to it
+        self.refused = ""
         self.connected = asyncio.Event()
         self.last_error = ""
         self._task: Optional[asyncio.Task] = None
         self._queue: Any = None
+        self._waiting = 0       # (characters in it)
         self._closing = False
 
     @property
@@ -113,6 +149,8 @@ class MoonrakerClient:
         return self._session
 
     def headers(self) -> Dict[str, str]:
+        if self.refused:
+            raise NotConnected(self.refused)
         if self._token:
             return {"Authorization": f"Bearer {self._token}"}
         return {"X-Api-Key": self.api_key} if self.api_key else {}
@@ -121,17 +159,46 @@ class MoonrakerClient:
         """A user account's token (Moonraker's /access/login)."""
         if not self.username:
             return
+        try:
+            await self._login({"source": "moonraker"})
+        except RpcError as e:
+            if e.code != 401:
+                raise
+            # (not one of Moonraker's own users: LDAP's, where its owner set
+            # that. Not tried otherwise: Moonraker counts wrong logins)
+            if await self._default_source() in ("", "moonraker"):
+                raise
+            await self._login({})
+
+    async def _default_source(self) -> str:
+        """Where Moonraker looks a user up when it isn't told ("": it
+        doesn't say)."""
+        try:
+            async with self.session.get(
+                    self.url + "/access/info", timeout=web_client
+                    .ClientTimeout(total=REQUEST_TIMEOUT)) as r:
+                data = await r.json(content_type=None)
+            return str((data.get("result") or {}).get("default_source") or "")
+        except Exception:
+            return ""
+
+    async def _login(self, source: Dict[str, str]) -> None:
         async with self.session.post(
                 self.url + "/access/login",
-                json={"username": self.username, "password": self.password,
-                      "source": "moonraker"},
+                json=dict({"username": self.username,
+                           "password": self.password}, **source),
                 timeout=web_client.ClientTimeout(total=REQUEST_TIMEOUT)) as r:
             data = await r.json(content_type=None)
+            if r.status in (400, 401, 403):
+                # (Moonraker says 400 "Bad Request" of a wrong one)
+                raise RpcError(T("moonraker.login_wrong",
+                                 "the user name or password is wrong"), 401)
             if r.status >= 400:
                 msg = ((data or {}).get("error") or {}).get("message") \
                     if isinstance(data, dict) else None
-                raise RpcError(msg or f"login refused (HTTP {r.status})",
-                               r.status)
+                raise RpcError(msg or T(
+                    "moonraker.login_refused", "login refused (HTTP {code})",
+                    code=r.status), r.status)
             self._token = str(((data or {}).get("result") or {})
                               .get("token") or "")
 
@@ -146,6 +213,11 @@ class MoonrakerClient:
         if self._task:
             self._task.cancel()
             try:
+                while not self._task.done():
+                    # (again: before Python 3.12 a cancel can get lost
+                    # in asyncio.wait_for, and this waited for ever)
+                    self._task.cancel()
+                    await asyncio.wait({self._task}, timeout=5)
                 await self._task
             except BaseException:
                 pass
@@ -166,44 +238,137 @@ class MoonrakerClient:
             url += "?token=" + urllib.parse.quote(str(token))
         return url
 
+    async def _who(self, ask: Callable[..., Awaitable[Any]]) -> None:
+        """Raises when another printer answers at the address."""
+        if self.identity is None:
+            return
+        asked = [asyncio.ensure_future(ask(m, p)) for m, p in (
+            ("machine.system_info", {}),
+            ("printer.objects.query", {"objects": {
+                "toolhead": ["axis_minimum", "axis_maximum"]}}),
+            ("printer.info", {}))]
+        try:
+            await asyncio.wait(asked, timeout=WHO_TIMEOUT)
+            info, size, klippy = (
+                t.result() if t.done() and not t.exception() else None
+                for t in asked)
+            size = (size or {}).get("status") or {}
+            why = self.identity.check(info, size.get("toolhead"), str(
+                (klippy or {}).get("hostname") or ""))
+        except Exception:
+            # (whatever it is, not a reason to stay without the printer)
+            log.info("[pushraker] %s: who answers there", self.url,
+                     exc_info=True)
+            why = ""
+        finally:
+            for t in asked:
+                t.cancel()
+        self._who_again = why is None
+        self.refused = why or ""
+        if why:
+            raise RpcError(why)
+
+    async def _who_http(self, method: str, params: Dict[str, Any]) -> Any:
+        """_who's questions without the API key or login: a Moonraker that
+        trusts this machine answers them."""
+        path = "/" + method.replace(".", "/")
+        if params:
+            path += "?toolhead=axis_minimum,axis_maximum"
+        async with self.session.get(self.url + path, timeout=web_client
+                                    .ClientTimeout(total=WHO_TIMEOUT)) as r:
+            data = await r.json(content_type=None) if r.status == 200 \
+                else None
+            return data.get("result") if isinstance(data, dict) else None
+
+    async def still_same(self) -> bool:
+        """Klipper is ready: asked again where it couldn't be told before.
+        False: another printer's, and the connection is closed."""
+        if self.identity is None or not self._who_again:
+            return True
+        if not self.identity.known:
+            # (added before this was kept, or just now: only learned, and
+            # nothing waits for it)
+            asyncio.ensure_future(self._who(self.call))
+            return True
+        try:
+            await self._who(self.call)
+        except RpcError:
+            if self._ws is not None:
+                await self._ws.close()
+            return False
+        self._who_again = False
+        return True
+
     async def _run(self) -> None:
         delays = iter(RECONNECT)
         delay = 1
+        # How often the saved name was taken, one connection after another
+        taken = 0
         while not self._closing:
+            wait: Optional[float] = None
             try:
+                known = self.identity is not None and \
+                    bool(self.identity.known)
+                self._who_again = True
+                if known and (self.api_key or self.username):
+                    # (before the key goes out)
+                    await self._who(self._who_http)
                 # A printer switching off mid-connection can leave a
                 # connect hanging: give up after CONNECT_TIMEOUT and try
                 # again (a live connection's own check is the heartbeat)
                 ws = await asyncio.wait_for(self.session.ws_connect(
                     await self._ws_url(), heartbeat=30,
-                    max_msg_size=64 * 1024 * 1024), CONNECT_TIMEOUT)
+                    max_msg_size=MESSAGE_MAX), CONNECT_TIMEOUT)
                 async with ws:
                     self._ws = ws
-                    self._queue = asyncio.Queue()
+                    self._queue, self._waiting = asyncio.Queue(), 0
                     worker = asyncio.ensure_future(self._work(self._queue))
                     reader = asyncio.ensure_future(self._read(ws))
                     try:
+                        if known and self._who_again:
+                            await self._who(self.call)
                         ident = {
                             "version": __version__, "type": "agent",
                             "url": "https://github.com/noon92/pushraker",
                             **({"api_key": self.api_key}
                                if self.api_key else {})}
+                        # Each connection under the saved name: a
+                        # name taken for want of it is never kept
+                        self.agent = self.saved_agent
+                        if taken >= len(AGENT_WAITS):
+                            # Taken all the same (another pushraker with
+                            # that name): one of its own for this
+                            # connection
+                            self.agent = AGENT + "-" + secrets.token_hex(3)
+                            log.info("[pushraker] %s: another pushraker is "
+                                     "connected; joining as %s", self.url,
+                                     self.agent)
                         try:
                             await self.call("server.connection.identify",
                                             {"client_name": self.agent,
                                              **ident})
                         except RpcError as e:
-                            if "already" not in str(e).lower():
+                            if e.code == -32601:
+                                # A Moonraker from before March 2022: its
+                                # connections have no names. The rest is
+                                # asked as always
+                                log.info("[pushraker] %s: an older "
+                                         "Moonraker, connected without a "
+                                         "name", self.url)
+                            # After a drop only this side noticed,
+                            # Moonraker still holds the connection from
+                            # before, under that name, for a moment: tried
+                            # again, on a new connection (this one counts
+                            # as identified, and can't be a second time)
+                            elif "already registered" not in \
+                                    str(e).lower() or \
+                                    taken >= len(AGENT_WAITS):
                                 raise
-                            # Taken all the same (two installs sharing one
-                            # saved name): one of its own for now
-                            self.agent = AGENT + "-" + secrets.token_hex(3)
-                            log.info("[pushraker] %s: another pushraker is "
-                                     "connected; joining as %s", self.url,
-                                     self.agent)
-                            await self.call("server.connection.identify",
-                                            {"client_name": self.agent,
-                                             **ident})
+                            else:
+                                wait = AGENT_WAITS[taken]
+                                taken += 1
+                                raise NameTaken()
+                        taken = 0
                         for name in self.remote:
                             try:
                                 await self.call(
@@ -233,6 +398,8 @@ class MoonrakerClient:
                         if self.on_connect:
                             await self.on_connect()
                         await reader
+                        if self.refused:
+                            raise RpcError(self.refused)
                         # (ended with no error: said, so a connection that
                         # keeps closing shows in the log)
                         if not self._closing:
@@ -244,18 +411,22 @@ class MoonrakerClient:
                         worker.cancel()
             except asyncio.CancelledError:
                 raise
+            except NameTaken:
+                pass
             except Exception as e:
                 # In words: refused, no answer, a login needed
                 self.last_error = str(e) if isinstance(e, RpcError) \
                     else web_client.why(e)
-                log.info("[pushraker] %s: %s", self.url, self.last_error)
+                log.info("[pushraker] %s: %s", self.url, in_english(
+                    e if isinstance(e, RpcError) else web_client.why(e)))
             finally:
-                self._ws = None
+                self._ws = self._queue = None
                 was = self.connected.is_set()
                 self.connected.clear()
                 for fut in self._pending.values():
                     if not fut.done():
-                        fut.set_exception(NotConnected("disconnected"))
+                        fut.set_exception(NotConnected(T(
+                            "moonraker.disconnected", "disconnected")))
                 self._pending.clear()
                 if was and self.on_disconnect:
                     try:
@@ -264,8 +435,9 @@ class MoonrakerClient:
                         log.exception("[pushraker] on_disconnect")
             if self._closing:
                 break
-            delay = next(delays, delay)
-            await asyncio.sleep(delay)
+            if wait is None:
+                wait = delay = next(delays, delay)
+            await asyncio.sleep(wait)
 
     async def _read(self, ws: web_client.ClientWebSocketResponse) -> None:
         async for msg in ws:
@@ -306,7 +478,13 @@ class MoonrakerClient:
                 # earlier one
                 args = params if isinstance(params, list) else \
                     ([] if params is None else [params])
-                self._queue.put_nowait((self.notify[method], args))
+                if self._waiting > WAITING_MAX:
+                    log.warning("[pushraker] %s: Moonraker sends more than "
+                                "can be read; connecting again", self.url)
+                    break
+                size = len(msg.data)
+                self._waiting += size
+                self._queue.put_nowait((self.notify[method], args, size))
             elif method in self.remote:
                 kw = params if isinstance(params, dict) else {}
                 asyncio.ensure_future(self._dispatch(
@@ -330,9 +508,13 @@ class MoonrakerClient:
             log.warning("[pushraker] couldn't answer a relayed request")
 
     async def _work(self, queue: "asyncio.Queue") -> None:
-        while True:
-            fn, args = await queue.get()
+        # (while it is this connection's: before Python 3.12 the cancel at
+        # its end gets lost in the call the handler waits for)
+        while queue is self._queue:
+            fn, args, size = await queue.get()
             await self._dispatch(fn, args, {})
+            if queue is self._queue:
+                self._waiting -= size
 
     async def _dispatch(self, fn: Handler, args: list, kw: dict) -> None:
         try:
@@ -346,7 +528,8 @@ class MoonrakerClient:
                    timeout: float = REQUEST_TIMEOUT) -> Any:
         ws = self._ws
         if ws is None or ws.closed:
-            raise NotConnected("not connected to Moonraker")
+            raise NotConnected(T("moonraker.not_connected",
+                                 "not connected to Moonraker"))
         rid = next(self._ids)
         fut = asyncio.get_event_loop().create_future()
         self._pending[rid] = fut
@@ -372,6 +555,8 @@ class MoonrakerClient:
                 method, self.url + path, headers=self.headers(),
                 timeout=web_client.ClientTimeout(total=REQUEST_TIMEOUT),
                 **kw) as r:
+            if 300 <= r.status < 400:
+                raise RpcError(f"HTTP {r.status}", r.status)
             data = await r.json(content_type=None)
             if r.status >= 400:
                 msg = ((data or {}).get("error") or {}).get("message") \
@@ -397,6 +582,8 @@ class MoonrakerClient:
         False when it's missing or bigger than max_bytes (nothing kept).
         tail: a bigger file's last max_bytes instead (a long log's newest
         part)."""
+        if self.refused:
+            return False
         tmp = dest + ".part"
         got = 0
         headers = self.headers()
@@ -406,7 +593,7 @@ class MoonrakerClient:
             async with self.session.get(
                     self.url + path, headers=headers,
                     timeout=web_client.ClientTimeout(total=None,
-                                                  sock_read=60)) as r:
+                                                  sock_read=30)) as r:
                 if _again and await self._renew(r.status):
                     return await self.download(path, dest, max_bytes, tail,
                                                _again=False)
@@ -415,11 +602,25 @@ class MoonrakerClient:
                 if int(r.headers.get("Content-Length") or 0) > max_bytes:
                     return False
                 with open(tmp, "wb") as f:
+                    # Written half a megabyte at a time, never on the
+                    # event loop: a slow card holds a write up
+                    held: List[bytes] = []
+                    size = 0
                     async for chunk in r.content.iter_chunked(65536):
                         got += len(chunk)
                         if got > max_bytes:
                             raise ValueError("too big")
-                        f.write(chunk)
+                        held.append(chunk)
+                        size += len(chunk)
+                        if size >= 512 * 1024:
+                            await _in_thread(f.writelines, held)
+                            held, size = [], 0
+                    if held and got == size:
+                        # (a small file, a configuration: as it always
+                        # was, with no wait for a thread's turn)
+                        f.writelines(held)
+                    elif held:
+                        await _in_thread(f.writelines, held)
             os.replace(tmp, dest)
             return True
         except Exception:
@@ -455,6 +656,21 @@ class MoonrakerClient:
     async def delete_file(self, path: str) -> Any:
         """DELETE /server/files/<root>/<path>."""
         return await self.http_json("DELETE", "/server/files/" + path)
+
+    async def fetch_bytes(self, path: str,
+                          _again: bool = True) -> Optional[bytes]:
+        """A file as it is on the printer (one that is changed and written
+        back: its bytes needn't be UTF-8)."""
+        try:
+            async with self.session.get(
+                    self.url + path, headers=self.headers(),
+                    timeout=web_client.ClientTimeout(total=REQUEST_TIMEOUT)
+                    ) as r:
+                if _again and await self._renew(r.status):
+                    return await self.fetch_bytes(path, _again=False)
+                return await r.read() if r.status == 200 else None
+        except Exception:
+            return None
 
     async def fetch_text(self, path: str,
                          _again: bool = True) -> Optional[str]:

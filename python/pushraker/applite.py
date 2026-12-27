@@ -31,19 +31,21 @@ PUSHRAKER_APPRISE_ALL=1 turns this off."""
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 import re
 import tempfile
 import threading
-from typing import Any, Dict, Iterable, Optional, Set
+from typing import Any, Dict, Iterable, Optional
+from urllib.parse import parse_qs, quote, urlsplit
 
 log = logging.getLogger(__name__)
 
-# Pushraker's own kinds (ntfy.py, discord.py), registered by Apprise's
+# Pushraker's own kinds (ntfy.py, discord.py, services.py, webhook.py), registered by Apprise's
 # decorator, which first asks whether the kind is taken: not a reason to
 # load everything
-OWN = {"pntfy", "discordwh", "discorddm"}
+OWN = {"pntfy", "discordwh", "discorddm", "psvc", "pjson"}
 
 _lock = threading.RLock()
 _local = threading.local()
@@ -119,13 +121,24 @@ def index() -> Dict[str, str]:
     return out
 
 
+def _temp() -> Any:
+    """Where: in memory when the disk is almost full (without its service
+    a notification can't go out)."""
+    from . import diskroom
+    try:
+        return diskroom.temp_dir()
+    except OSError:
+        return None
+
+
 def _load(names: Iterable[str]) -> None:
     """These plugin files, through the manager's own loader (it loads
     what a folder lists: a folder listing only these)."""
     names = [n for n in names if n not in dict.keys(_mgr._module_map)]
     if not names:
         return
-    with tempfile.TemporaryDirectory(prefix="pushraker-apprise-") as d:
+    with tempfile.TemporaryDirectory(prefix="pushraker-apprise-",
+                                     dir=_temp()) as d:
         for n in names:
             open(os.path.join(d, n + ".py"), "w").close()
         with _Quiet():
@@ -265,7 +278,7 @@ def install() -> bool:
                 return False
             _mgr = mgr
             with tempfile.TemporaryDirectory(
-                    prefix="pushraker-apprise-") as d:
+                    prefix="pushraker-apprise-", dir=_temp()) as d:
                 # Nothing listed: the manager counts as loaded, empty
                 with _Quiet():
                     mgr.load_modules(path=d)
@@ -291,6 +304,138 @@ def need(urls: Iterable[str]) -> None:
         kind = str(url or "").strip().partition("://")[0].lower()
         if kind and kind not in OWN:
             _want(kind)
+
+
+def _table() -> Any:
+    """The installed Apprise's table by address kind, whichever version
+    it is (from 1.7 on a manager, before that a plain dict)."""
+    if _mgr is not None:
+        return _mgr._schema_map
+    import importlib
+    for where, name in (("apprise.plugins", "N_MGR"),
+                        ("apprise.manager_plugins", "NotificationManager"),
+                        ("apprise.common", "NOTIFY_SCHEMA_MAP")):
+        try:
+            got = getattr(importlib.import_module(where), name)
+        except (ImportError, AttributeError):
+            continue
+        return got() if isinstance(got, type) else got
+    return {}
+
+
+def has(kind: str) -> bool:
+    """Whether the installed Apprise has a service for this kind of
+    address. Nothing is loaded for it (where services load one by one):
+    a typo must not load them all."""
+    if _installed and not _full:
+        return dict.__contains__(_mgr._schema_map, kind) or kind in index()
+    return kind in _table()
+
+
+def service(kind: str) -> Any:
+    """The installed Apprise's class for this kind of address, loaded."""
+    return _table()[kind]
+
+
+# At the end of an "Other" destination's address (services.MARK)
+OTHERS = "prkr=other"
+
+
+@functools.lru_cache(maxsize=32)
+def _provider(domain: str) -> str:
+    """The server Apprise uses for a mail provider's domain entered in its
+    place (gmx.de: mail.gmx.com); "": it has none for it."""
+    import importlib
+    for where in ("apprise.plugins.email.templates",
+                  "apprise.plugins.NotifyEmail"):
+        try:
+            rows = importlib.import_module(where).EMAIL_TEMPLATES
+        except (ImportError, AttributeError):
+            continue
+        for _name, rx, what in rows:
+            if rx.match("x@" + domain):
+                return str(what.get("smtp_host") or "").lower()
+    return ""
+
+
+@functools.lru_cache(maxsize=64)
+def mail_server_read(host: str, user: str) -> bool:
+    """Whether Apprise reads this email server as the one entered."""
+    url = (f"mailtos://{quote(user or 'x', safe='')}:x@{host}:587"
+           "?from=x%40x.example&to=x%40x.example")
+    try:
+        import apprise
+        ap = apprise.Apprise()
+        return bool(ap.add(url)) and not astray(url, ap) and all(
+            getattr(x, "smtp_host", True) for x in ap)
+    except Exception:
+        return True             # (not a reason to stop it)
+
+
+def astray(url: str, services: Any) -> bool:
+    """Whether Apprise would send this somewhere else than the address says:
+    it takes a server's name it can't read for something else (ntfy.sh's
+    topics, the server of an email login). The last word on it, whatever the
+    checks of what was typed let through."""
+    kind, _, rest = url.partition("://")
+    kind = kind.lower()
+    if kind not in ("ntfy", "ntfys", "gotify", "gotifys", "json", "jsons",
+                    "mailto", "mailtos"):
+        return False
+    try:
+        parts = urlsplit("x://" + rest)
+        want = (parts.hostname or "").rstrip(".").lower()
+    except ValueError:
+        return True
+    if url.endswith(OTHERS):
+        # Apprise's own address: a name in the server's place can be meant
+        # as something else there (ntfy://topic, an email domain with smtp=)
+        q = parse_qs(parts.query)
+        if "smtp" in q if kind.startswith("mailto") else (
+                kind.startswith("ntfy") and (
+                    "mode" in q or not parts.path.strip("/")
+                    or not ("@" in parts.netloc or "token" in q))):
+            return False
+    for service in services:
+        got = getattr(service, "smtp_host" if kind.startswith("mailto")
+                      else "host", ...)
+        if got is ...:
+            continue            # (it doesn't say: no reason to stop it)
+        if not got and not kind.startswith("mailto"):
+            # (ntfy: its public server)
+            if want in ("ntfy.sh", "www.ntfy.sh"):
+                continue
+            return True
+        got = str(got or "").strip("[]").rstrip(".").lower()
+        if got and got != want and not (
+                kind.startswith("mailto") and _provider(want) == got):
+            return True
+    return False
+
+
+def threads(most: int) -> None:
+    """Standalone, in its event loop: as many threads as this for sending,
+    every printer together. (Apprise has six to eight, in pools of its own
+    or, in older versions, the loop's: one server that takes messages and
+    says nothing held up every printer's faults at all the others.)"""
+    import asyncio
+    from concurrent.futures import ThreadPoolExecutor
+    asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(most))
+    try:
+        import apprise.apprise as made
+    except ImportError:
+        return
+    for name in ("_shared_executor", "_coordinator_executor"):
+        if getattr(made, name, 0) is None:
+            setattr(made, name, ThreadPoolExecutor(most))
+
+
+def usable(kind: str) -> bool:
+    """False: its service needs a library that isn't installed."""
+    try:
+        return bool(getattr(_table()[kind], "enabled", True))
+    except Exception:
+        return True
 
 
 def state() -> Dict[str, Any]:

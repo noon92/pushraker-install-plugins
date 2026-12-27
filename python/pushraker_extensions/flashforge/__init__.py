@@ -29,9 +29,32 @@ print job:
 from __future__ import annotations
 import json
 import os
+import re
 from typing import Any, Dict, Optional, Sequence
 
 from pushraker.printers import Printer
+
+try:
+    from pushraker.i18n import extension
+    T = extension("flashforge")
+except ImportError:
+    # A Pushraker from before languages: in English
+    def T(_key: str, _english: str, _many: str = "", **values: Any) -> str:
+        return re.sub(r"\{(\w+)\}", lambda m: str(values.get(
+            m.group(1), m.group(0))),
+            _many if _many and str(values.get("n")) != "1" else _english)
+
+
+class Words:
+    """An attribute whose texts are looked up each time it's read: in the
+    language Pushraker is in then."""
+
+    def __init__(self, read: Any) -> None:
+        self.read = read
+
+    def __get__(self, obj: Any, owner: Any = None) -> Any:
+        return self.read()
+
 
 # Zmod's recovery record: written while printing, removed when a print ends
 ZMOD_RESTORE = "/opt/config/mod_data/klipper_data.json"
@@ -53,6 +76,16 @@ CREATOR_5 = "mcu eheaterboard"
 class Flashforge(Printer):
     name = "Flashforge"
     web_page_name = "Web UI"
+    # The chamber light, one white LED: in Flashforge's own configuration of
+    # the Adventurer 5M, the AD5X and the Creator 5 (github.com/ghzserg/zmod,
+    # Native_firmware/config), and on all three printers this was made from.
+    # Zmod's SET_LED does nothing until its start is over, then what
+    # Klipper's does
+    picture_light = "led chamber_led"
+    # Zmod's Klipper, on Cancel in the web interface (github.com/ghzserg/
+    # klipper, klippy/gcode.py check_cancel): it stops the print like a
+    # pause, then runs CANCEL_PRINT
+    cancel_errors = ("Operation cancelled",)
     # ADC values Flashforge's configs read through temperature_sensor
     hidden_objects = (
         "temperature_sensor weightValue", "temperature_sensor filamentValue",
@@ -61,6 +94,16 @@ class Flashforge(Printer):
         "temperature_sensor extruder_servo_value",
     )
 
+    # The maker's page about maintenance (Maintenance due's button)
+    maintenance_urls = {
+        "Flashforge AD5X":
+            "https://wiki.flashforge.com/en/ad5x/maintenance",
+        "Flashforge Creator 5":
+            "https://wiki.flashforge.com/en/creator-series/creator-5-series/"
+            "maintenance",
+        "Flashforge Adventurer 5M":
+            "https://wiki.flashforge.com/en/adventurer-series/maintenance",
+    }
     @classmethod
     def matches(cls, objects: Sequence[str]) -> bool:
         return any(o in objects for o in ZMOD + KILN_AD5X + (CREATOR_5,))
@@ -68,18 +111,26 @@ class Flashforge(Printer):
     def __init__(self, objects: Sequence[str]) -> None:
         super().__init__(objects)
         o = set(self.objects)
+        # (the fault button: Flashforge's list of each model's error codes)
         if CREATOR_5 in o:
             self.model_name = "Flashforge Creator 5"
+            self.error_index_url = (
+                "https://wiki.flashforge.com/en/creator-series/"
+                "creator-5-series/error_code_creator_5")
         elif "zmod_ifs" in o or any(x in o for x in KILN_AD5X):
             # The AD5X's IFS (four-spool changer); Kiln OS is AD5X-only
             self.model_name = "Flashforge AD5X"
+            self.error_index_url = (
+                "https://wiki.flashforge.com/en/ad5x/error_code_list_ad5x")
         else:
             self.model_name = "Flashforge Adventurer 5M"
 
 
-    RESUME = {"zmod": "Resume it with ZRESTORE (or the prompt on the "
-                      "screen).",
-              "kiln": "Resume it with RESUME_INTERRUPTED CONFIRM=1."}
+    RESUME = Words(lambda: {
+        "zmod": T("flashforge.resume.zmod", "Resume it with ZRESTORE (or "
+                  "the prompt on the screen)."),
+        "kiln": T("flashforge.resume.kiln",
+                  "Resume it with RESUME_INTERRUPTED CONFIRM=1.")})
 
     async def recovery_kind(self, query: Any) -> str:
         if "ad5x_resume" in self.objects:

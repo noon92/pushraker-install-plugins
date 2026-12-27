@@ -45,6 +45,19 @@ def out(s=""):
     lines.append(s)
 
 
+ANSWER_MAX = 16 * 1024 * 1024
+
+
+class _Stays(urllib.request.HTTPRedirectHandler):
+    """A redirect is an answer: followed, it would take the API key along."""
+
+    def redirect_request(self, *_a, **_k):
+        return None
+
+
+_OPEN = urllib.request.build_opener(_Stays)
+
+
 def http(base, path, method="GET", body=None, timeout=10):
     """(status, JSON or text) for an HTTP request to Moonraker."""
     data = json.dumps(body).encode() if body is not None else None
@@ -54,11 +67,11 @@ def http(base, path, method="GET", body=None, timeout=10):
     req = urllib.request.Request(base + path, data=data, method=method,
                                  headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            raw = r.read()
+        with _OPEN.open(req, timeout=timeout) as r:
+            raw = r.read(ANSWER_MAX)
             status = r.status
     except urllib.error.HTTPError as e:
-        raw, status = e.read(), e.code
+        raw, status = e.read(ANSWER_MAX), e.code
     except Exception as e:
         return None, f"{type(e).__name__}: {e}"
     try:
@@ -309,9 +322,9 @@ def run(host, port, local, ask):
         if console:
             try:
                 ws.call("printer.gcode.script",
-                        {"script": 'RESPOND MSG="pushraker API check"'})
+                        {"script": "STATUS"})
                 got = [d for d in ws.wait_for("notify_gcode_response", 3)
-                       if "pushraker API check" in json.dumps(d)]
+                       if "Klipper state" in json.dumps(d)]
                 check("printer.gcode.script and notify_gcode_response",
                       bool(got), "arrived" if got else "not seen in 3 s")
             except Exception as e:

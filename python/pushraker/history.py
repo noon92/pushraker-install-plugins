@@ -13,7 +13,8 @@ nothing is stored). How many are kept is Pushraker's, for every printer
 (Pushraker › General): KEEP, kept in <folder>/history_keep (load_keep;
 standalone: the host's data folder). On a printer both limits have a
 ceiling (CAP); standalone has none (uncapped()). Blocking file work:
-call from a thread.
+call from a thread. Nothing is added while the disk is almost full
+(diskroom.py); on a printer the oldest then make room (make_room).
 
 Each entry's folder also holds an empty file named rid.<its rid>, so a
 page of the history is chosen (by whose it is, later by notification)
@@ -31,6 +32,7 @@ entry.json:
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import shutil
@@ -39,10 +41,13 @@ import time
 import weakref
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from . import diskroom, i18n, old_defaults
+
 # How many each printer keeps (0: none), and at most how many MB (each
 # printer's, pictures included), whichever is less. On a printer: at
 # most CAP; standalone (uncapped()): any number, a larger default count
 CAP = (500, 200)
+NO_LIMIT = (10 ** 6, 10 ** 6)
 KEEP_DEFAULT = 27
 MB_DEFAULT = 5
 STANDALONE_DEFAULT = (50, 5)
@@ -62,6 +67,11 @@ def uncapped() -> None:
     KEEP, MB = KEEP_DEFAULT, MB_DEFAULT
 
 
+def old_keep() -> int:
+    """How many the versions before kept by default, here."""
+    return old_defaults.HISTORY["printer" if _cap else "standalone"]
+
+
 def cap() -> Optional[tuple]:
     return _cap
 
@@ -70,26 +80,28 @@ def check_keep(n: Any) -> int:
     """How many to keep, as a whole number from 0 (off) up to the cap;
     ValueError saying what it must be otherwise."""
     hi = _cap[0] if _cap else None
-    what = f"0 (off) to {hi}" if hi else "0 (off) or more"
     try:
         v = int(str(n).strip())
     except (TypeError, ValueError):
-        raise ValueError(f"Notifications kept: a whole number, {what}")
+        raise ValueError(i18n.t("srv.hist.keep_to_number", max=hi) if hi
+                         else i18n.t("srv.hist.keep_number"))
     if v < 0 or (hi is not None and v > hi):
-        raise ValueError(f"Notifications kept: {what}")
+        raise ValueError(i18n.t("srv.hist.keep_to", max=hi) if hi
+                         else i18n.t("srv.hist.keep"))
     return v
 
 
 def check_mb(n: Any) -> int:
     """The size limit, as whole MB from 1 up to the cap."""
     hi = _cap[1] if _cap else None
-    what = f"1 to {hi} MB" if hi else "1 MB or more"
     try:
         v = int(str(n).strip())
     except (TypeError, ValueError):
-        raise ValueError(f"Size limit: a whole number, {what}")
+        raise ValueError(i18n.t("srv.hist.size_to_number", max=hi) if hi
+                         else i18n.t("srv.hist.size_number"))
     if v < 1 or (hi is not None and v > hi):
-        raise ValueError(f"Size limit: {what}")
+        raise ValueError(i18n.t("srv.hist.size_to", max=hi) if hi
+                         else i18n.t("srv.hist.size"))
     return v
 
 
@@ -119,12 +131,27 @@ def load_keep(folder: str) -> int:
     try:
         # "<how many>" (before the size limit), or "<how many> <MB>"
         with open(_keep_file, encoding="utf-8") as f:
-            parts = f.read().split()
-        KEEP = clamp_keep(parts[0])
-        if len(parts) > 1:
+            parts = [int(x) for x in f.read().split()]
+        # (the third: which of the two were at their default, 1 the first,
+        # 2 the second. Without it, from before: the default's value)
+        same = parts[2] if len(parts) > 2 else \
+            (parts[0] == old_keep()) \
+            + 2 * (parts[1:2] == [old_defaults.HISTORY_MB])
+        if not same & 1:
+            KEEP = clamp_keep(parts[0])
+        if len(parts) > 1 and not same & 2:
             MB = clamp_mb(parts[1])
-    except (OSError, ValueError, IndexError):
+    except FileNotFoundError:
         pass
+    except (OSError, ValueError, IndexError):
+        # There, but what it says is lost: the most that can be kept, so
+        # nothing saved is deleted for it (standalone, with no ceiling:
+        # more than there can be), until Keep is saved again
+        KEEP, MB = _cap or NO_LIMIT
+        logging.warning(
+            "[pushraker] %s can't be read: up to %d notifications and %d MB "
+            "are kept for each printer until Keep is saved again on "
+            "Pushraker > General", _keep_file, KEEP, MB)
     for h in list(INSTANCES):
         h.set_keep(KEEP)
     return KEEP
@@ -134,21 +161,25 @@ def set_keep_all(n: Any, mb: Any = None, clamp: bool = False) -> int:
     """Pushraker › General's Keep (how many, and at most how many MB):
     saved, and every printer's history trimmed to it (or emptied: off).
     ValueError for a value that isn't allowed; with `clamp` (a restore)
-    the nearest allowed one is used instead."""
+    the nearest allowed one is used instead. OSError when it can't be
+    saved: then nothing changes."""
     global KEEP, MB
     n = clamp_keep(n) if clamp else check_keep(n)
     if mb is not None:
         mb = clamp_mb(mb) if clamp else check_mb(mb)
-    KEEP = n
-    if mb is not None:
-        MB = mb
+    else:
+        mb = MB
     if _keep_file:
-        try:
-            os.makedirs(os.path.dirname(_keep_file), exist_ok=True)
-            with open(_keep_file, "w", encoding="utf-8") as f:
-                f.write(f"{n} {MB}\n")
-        except OSError:
-            pass
+        os.makedirs(os.path.dirname(_keep_file), exist_ok=True)
+        # (whole or not at all: a full disk or a power cut left it empty)
+        tmp = _keep_file + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(f"{n} {mb} {(n == KEEP_DEFAULT) + 2 * (mb == MB_DEFAULT)}"
+                    "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, _keep_file)
+    KEEP, MB = n, mb
     for h in list(INSTANCES):
         h.set_keep(n)
     return n
@@ -193,9 +224,49 @@ def totals() -> Dict[str, int]:
 def clear_all() -> None:
     for h in _each():
         h.clear()
+
+
+# The newest that a full disk never takes: a few hundred KB
+ROOM_KEEPS = 5
+
+
+def make_room(enough: Callable[[], bool]) -> int:
+    """The disk is almost full: the oldest notifications deleted, one at a
+    time, until there is enough room or only the newest few are left. How
+    many went."""
+    gone = 0
+    for h in _each():
+        gone += h.make_room(enough)
+    return gone
+
+
 RX_ID = re.compile(r"^\d{13}-\d{3}$")
 RX_RID = re.compile(r"[A-Za-z0-9_.-]{1,80}")
 PER_PAGE_MAX = 60
+
+
+def shown(entry: Dict[str, Any]) -> Dict[str, Any]:
+    """An entry for the page: the notification's name, kept in English, in
+    Pushraker's language now. (What set it off, "received", stays as it is
+    kept: the page goes by it.)"""
+    if i18n.saying() == i18n.ENGLISH:
+        return entry
+    from . import settings
+    rid, key = str(entry.get("rid") or ""), str(entry.get("key") or "")
+    row = next((r for r in (
+        "macro" if rid.startswith("macro_") else "progress"
+        if rid.startswith("progress_") else key, rid)
+        if r in settings.ROW_LABELS), "")
+    out = dict(entry)
+    if rid == "test":
+        # (the editor's Test: of which notification)
+        of = key[len("custom_"):] if key.startswith("custom_") else \
+            settings.row_label(settings.TEMPLATE[key][1]) \
+            if key in settings.TEMPLATE else ""
+        out["label"] = i18n.t("srv.hist.test") + (f": {of}" if of else "")
+    elif row and not rid.startswith("custom_"):
+        out["label"] = settings.row_label(row)
+    return out
 
 
 def page(listed: List[Tuple[str, str, Any]], read: Callable[[Any, str],
@@ -217,7 +288,7 @@ def page(listed: List[Tuple[str, str, Any]], read: Callable[[Any, str],
     for ident, _rid, whose in listed[number * per:number * per + per]:
         d = read(whose, ident)
         if d is not None:
-            out.append(d)
+            out.append(shown(d))
     return {"entries": out, "page": number, "pages": pages,
             "count": len(listed)}
 # Pictures bigger than this are kept as they are but not served larger
@@ -250,6 +321,8 @@ class Entry:
             "links": links, "pictures": [], "sends": []}
         self._pics: Dict[str, str] = {}     # source path -> file name
         self._lock = threading.Lock()
+        # Two destinations done at once each write the entry, on threads
+        self.writing = threading.Lock()
 
     @property
     def folder(self) -> str:
@@ -264,7 +337,8 @@ class Entry:
             if path in self._pics:
                 return self._pics[path]
             try:
-                if os.path.getsize(path) > PICTURE_MAX:
+                if os.path.getsize(path) > PICTURE_MAX or \
+                        diskroom.low(self.history.folder):
                     return ""
                 os.makedirs(self.folder, exist_ok=True)
                 ext = os.path.splitext(path)[1].lower()
@@ -296,20 +370,26 @@ class History:
         # id -> rid, from each entry's rid.<rid> file (an entry from
         # before it: its entry.json read once, and the file written)
         self._rids: Dict[str, str] = {}
+        # id -> bytes, of entries already written (one never changes
+        # after that): not measured again at every notification
+        self._sizes: Dict[str, int] = {}
+        # Those still being sent (one waiting for the internet can become
+        # the oldest: its pictures are there, its entry.json not yet)
+        self._open: "weakref.WeakSet[Entry]" = weakref.WeakSet()
         INSTANCES.add(self)
 
     def new_id(self) -> str:
         with self._lock:
-            ms = int(time.time() * 1000)
-            n = 0
-            while True:
-                ident = f"{ms:013d}-{n:03d}"
-                if ident > self._last:
-                    break
-                if n < 999:
-                    n += 1
-                else:
+            # After the newest there is, whatever the clock says: one set
+            # back (a printer with no clock of its own starts at an old
+            # date) made each new entry the oldest, removed at once
+            last = self._last or next(iter(self._ids()), "")
+            ms, n = int(time.time() * 1000), 0
+            if last and f"{ms:013d}-{n:03d}" <= last:
+                ms, n = int(last[:13]), int(last[14:]) + 1
+                if n > 999:
                     ms, n = ms + 1, 0
+            ident = f"{ms:013d}-{n:03d}"
             self._last = ident
             return ident
 
@@ -319,29 +399,47 @@ class History:
 
     def start(self, rid: str, key: str, label: str, title: str, body: str,
               links: List[Any], test: bool = False) -> Optional[Entry]:
-        if not self.on or (not self.own and rid not in SYSTEM_ROWS):
+        if not self.on or (not self.own and rid not in SYSTEM_ROWS) or \
+                diskroom.low(self.folder):
             return None
-        return Entry(self, rid, key, label, title, body,
-                     [[str(a), str(b)] for a, b in links], test)
+        entry = Entry(self, rid, key, label, title, body,
+                      [[str(a), str(b)] for a, b in links], test)
+        with self._lock:
+            self._open.add(entry)
+        return entry
 
-    def finish(self, entry: Optional[Entry]) -> None:
-        """Written, then the oldest beyond `keep` removed."""
-        if entry is None or not self.on:
+    def finish(self, entry: Optional[Entry], done: bool = True) -> None:
+        """Written, then the oldest beyond `keep` removed. done=False: as
+        far as it has got (one destination has it, another is still
+        tried, or Pushraker stops): written again when it is done."""
+        if entry is None:
             return
-        data = dict(entry.data)
-        data["sends"] = sorted(data["sends"], key=lambda s: s.get("name")
-                               or "")
-        try:
-            os.makedirs(entry.folder, exist_ok=True)
-            tmp = os.path.join(entry.folder, "entry.json.part")
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(data, f, default=str)
-            os.replace(tmp, os.path.join(entry.folder, "entry.json"))
-            self._mark(entry.folder, str(data.get("rid") or ""))
-        except OSError:
+        if done:
+            with self._lock:
+                self._open.discard(entry)
+        if not self.on:
+            return
+        if diskroom.low(self.folder):
+            # (the disk filled up while it was being sent)
             shutil.rmtree(entry.folder, ignore_errors=True)
             return
-        self.prune()
+        with entry.writing:
+            data = dict(entry.data)
+            data["sends"] = sorted(data["sends"],
+                                   key=lambda s: s.get("name") or "")
+            try:
+                os.makedirs(entry.folder, exist_ok=True)
+                tmp = os.path.join(entry.folder, "entry.json.part")
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(data, f, default=str)
+                os.replace(tmp, os.path.join(entry.folder, "entry.json"))
+                self._mark(entry.folder, str(data.get("rid") or ""))
+            except OSError:
+                if done:        # (else it is written again, or was before)
+                    shutil.rmtree(entry.folder, ignore_errors=True)
+                return
+        if done:
+            self.prune()
 
     def _ids(self) -> List[str]:
         try:
@@ -351,18 +449,45 @@ class History:
         return sorted((n for n in names if RX_ID.match(n)), reverse=True)
 
     def prune(self) -> None:
-        ids = self._ids()
+        with self._lock:
+            sending = {e.id for e in self._open}
+        ids = [i for i in self._ids() if i not in sending]
         for ident in ids[self.keep:]:
             shutil.rmtree(os.path.join(self.folder, ident),
                           ignore_errors=True)
         # ...and the oldest beyond the size limit (the newest always stays)
         ids = ids[:self.keep]
-        sizes = [_size(os.path.join(self.folder, i)) for i in ids]
+        sizes, known = [], {}
+        for i in ids:
+            n = self._sizes.get(i)
+            if n is None:
+                folder = os.path.join(self.folder, i)
+                n = _size(folder)
+                if not os.path.exists(os.path.join(folder, "entry.json")):
+                    sizes.append(n)     # (still being put together)
+                    continue
+            known[i] = n
+            sizes.append(n)
+        self._sizes = known
         total, limit = sum(sizes), MB * 1024 * 1024
         while len(ids) > 1 and total > limit:
             total -= sizes.pop()
+            known.pop(ids[-1], None)
             shutil.rmtree(os.path.join(self.folder, ids.pop()),
                           ignore_errors=True)
+
+    def make_room(self, enough: Callable[[], bool]) -> int:
+        with self._lock:
+            sending = {e.id for e in self._open}
+        gone = 0
+        for ident in reversed(self._ids()[ROOM_KEEPS:]):
+            if enough():
+                break
+            if ident not in sending:
+                shutil.rmtree(os.path.join(self.folder, ident),
+                              ignore_errors=True)
+                gone += 1
+        return gone
 
     def set_keep(self, keep: int) -> None:
         self.keep = clamp_keep(keep)

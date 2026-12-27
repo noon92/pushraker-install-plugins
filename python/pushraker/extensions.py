@@ -5,13 +5,14 @@
 """Harnesses (printers) and plugins (extra hardware, firmware add-ons):
 which exist, which a printer needs, getting them, loading them.
 
-They aren't in the PyPI package, so a printer only carries what it uses.
+They aren't in the PyPI package, so a printer only carries what it uses
+(but for the Moonraker connector, which every printer uses: OWN_DIR).
 The official ones live in pushraker's repository (harnesses/<id>/,
 plugins/<id>/); extensions.json, built into each release
 (tools/catalog.py), lists them with what they match and their files'
 checksums. One a printer needs is downloaded from the repository at this
 version's release tag and checked against those checksums before it is
-written, the same way CodeMirror is (component.CODEMIRROR).
+written.
 
 Third-party ones install from a GitHub repository by hand, at the user's
 own risk: there is no checksum to hold them to.
@@ -48,9 +49,10 @@ import urllib.request
 import zipfile
 from types import ModuleType
 from typing import (Any, Callable, Dict, Iterable, Iterator, List, Optional,
-                    Sequence, Tuple)
+                    Sequence, Set, Tuple)
 
-from . import __version__
+from . import __version__, diskroom, i18n, putback, versions, wholefile
+from .versions import newer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CATALOG_FILE = os.path.join(HERE, "extensions.json")
@@ -66,10 +68,16 @@ MANIFESTS = {"harness": "harness.json", "plugin": "plugin.json"}
 SYSTEM_DIRS = ("/usr/local/share/pushraker/extensions",
                "/usr/share/pushraker/extensions",
                os.path.join(os.path.dirname(HERE), "pushraker_extensions"))
+# In the package itself: the Moonraker connector (pyproject.toml). Without
+# it an update left Pushraker waiting for a download
+OWN_DIR = os.path.join(HERE, "connectors")
 ID_RE = re.compile(r"^[a-z][a-z0-9_]{1,40}$")
 RAW_URL = ("https://raw.githubusercontent.com/noon92/pushraker/{ref}/"
            "{folder}/{id}/{file}")
 TIMEOUT = 15.
+# ensure(): an extension that couldn't be downloaded isn't tried again for
+# this long by the other printers that were waiting for it
+DL_RETRY = 60.
 # A plugin updated without a new Pushraker: the newest catalogue (this
 # file, on GitHub), read by Check for updates and once a day. A plugin's
 # entry may name the oldest Pushraker it works with ("requires_pushraker")
@@ -84,16 +92,26 @@ MAX_HISTORY = 16 * 1024 * 1024
 # In the install folder: the newest catalogue's plugins, the updates the
 # user took, the plugins whose automatic check is off, what was notified
 UPDATES_FILE = "_updates.json"
+# What a plugin's settings hold that is secret (an access token): apart
+# from the rest, for its owner's eyes only (mode 0600), never on a page,
+# in a backup, a log or a diagnostics file. Beside the harnesses and
+# plugins, outside printer_data/config, as pushraker.secrets is
+SECRETS_FILE = "_plugins.secrets"
 # Ids that can't be an extension's (folders of the install folder)
+# Official plugins there are no longer, taken off an installation that
+# still has them. bmcu (BMCU-Klipper): the BMCU is AFC's now.
+# home_assistant: the MQTT destination does it
+RETIRED = ("bmcu", "home_assistant")
 RESERVED = {"third_party"}
 # A third-party repository's files, unpacked, at most
 MAX_UNPACKED = 20 * 1024 * 1024
 # A third-party repository's download, at most
 MAX_REPO_BYTES = 5 * 1024 * 1024
+# An official one with more than this to download says how far it is
+# (Registry.downloading); a smaller one is there at once
+SHOWN_FROM = 200 * 1024
 # Files and folders in one (thousands of empty ones are a few KB packed)
 MAX_ENTRIES = 5000
-# Where an official extension's "docs" (a page and anchor) are
-DOCS_BASE = "https://github.com/noon92/pushraker/blob/main/docs/"
 GITHUB_RE = re.compile(
     r"^https?://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)"
     r"(?:\.git)?(?:/tree/([^/?#]+))?/?$")
@@ -102,7 +120,9 @@ log = logging.getLogger(__name__)
 
 
 # A harness's connector, as its row's tag names it (Plugins and harnesses)
-CONNECTOR_LABELS = {"moonraker": "Klipper", "bambu": "Bambu"}
+CONNECTOR_LABELS = {"moonraker": "Klipper", "bambu": "Bambu",
+                    "elegoo": "Elegoo", "anycubic": "Anycubic",
+                    "marlin": "Marlin", "prusa": "Prusa"}
 # A plugin's program built for each kind of computer (a manifest's
 # "builds": the FFmpeg plugin): release assets, gzipped, checked against
 # the manifest's checksums
@@ -153,7 +173,7 @@ def build_key() -> str:
 
 
 def build_name(key: str) -> str:
-    return BUILD_NAMES.get(key, key or "this computer")
+    return BUILD_NAMES.get(key, key or i18n.t("srv.ext.this_computer"))
 
 
 class Replaces(RuntimeError):
@@ -161,9 +181,9 @@ class Replaces(RuntimeError):
     about first (it takes that one's place)."""
 
     def __init__(self, ext_id: str, name: str, current: str = "") -> None:
-        super().__init__(f"{ext_id!r} is the id of "
-                         f"{current or 'Pushraker' + chr(39) + 's own ' + name}"
-                         ": it would take its place")
+        super().__init__(i18n.t(
+            "srv.ext.replaces" if current else "srv.ext.replaces_own",
+            id=repr(ext_id), name=current or name))
         # current: someone else's version already in its place
         self.ext_id, self.name, self.current = ext_id, name, current
 
@@ -178,18 +198,25 @@ def refs(version: str = __version__, first: str = "") -> List[str]:
     return out + ["v" + version.split("+")[0], "main"]
 
 
+# Every link to the docs that Pushraker shows: written as main's, in the
+# pages and here, and made this build's by docs_address
 DOCS_MAIN = "https://github.com/noon92/pushraker/blob/main/"
 
 
+def docs_address(path: str, ref: Optional[str] = None) -> str:
+    """A file of the repository, as a link for this build: on a build from
+    a branch (the catalogue's "ref": given, or read) that branch's, since
+    main doesn't have its new pages yet; else main's. Not the release
+    tag's: main keeps every address a release ever linked to
+    (tests/test_old_addresses.py), with the docs' later corrections, and a
+    plugin updated since can have a page the tag hasn't."""
+    ref = catalog_ref() if ref is None else ref
+    return DOCS_MAIN.replace("/main/", f"/{ref or 'main'}/") + path
+
+
 def docs_links(html: str) -> str:
-    """The pages' guide links for this build: main's docs, or on a test
-    build from a branch (catalogue "ref") that branch's, so a guide only
-    the branch has doesn't 404."""
-    ref = catalog_ref()
-    if not ref or ref == "main":
-        return html
-    return html.replace(DOCS_MAIN,
-                        f"https://github.com/noon92/pushraker/blob/{ref}/")
+    """The pages' guide links for this build."""
+    return html.replace(DOCS_MAIN, docs_address(""))
 
 
 def catalog_ref(path: str = CATALOG_FILE) -> str:
@@ -200,16 +227,16 @@ def catalog_ref(path: str = CATALOG_FILE) -> str:
         return ""
 
 
-def _vkey(v: Any) -> Tuple[int, ...]:
-    """A version's numbers ("1.2.0", "0.5.0.dev3", "0.5.0+test2"), to
-    compare."""
-    return tuple(int(x) for x in re.findall(r"\d+", str(v).split("+")[0]
-                                            .split(".dev")[0])[:4])
-
-
-def newer(a: Any, b: Any) -> bool:
-    """Version a is newer than b."""
-    return _vkey(a) > _vkey(b)
+def _for_this_python(folder: str) -> bool:
+    """Whether the compiled parts of the packages in a folder (if any) are
+    for the Python that runs: "...cpython-312-...so", "...cp312-...pyd"."""
+    ours = "%d%d" % sys.version_info[:2]
+    for _at, _dirs, names in os.walk(folder):
+        for name in names:
+            m = re.search(r"\.(?:cpython-|cp)(\d+)[\w-]*\.(?:so|pyd)$", name)
+            if m:
+                return m.group(1) == ours
+    return True
 
 
 def load_catalog(path: str = CATALOG_FILE) -> Dict[str, Dict[str, Any]]:
@@ -232,7 +259,17 @@ def matches(manifest: Dict[str, Any], objects: Sequence[str],
     """Whether a manifest's "match" says it's needed: objects_any (one of
     these Klipper objects), objects_all (all of them), paths_any (one of
     these files or folders exists: only on the printer itself). Several
-    keys must all hold; no keys: never (installed by hand only)."""
+    keys must all hold; no keys: never (installed by hand only), nor one
+    that can't be read (someone else's manifest: it must not stop
+    Pushraker from loading, or the page it's removed on)."""
+    try:
+        return _matches(manifest, objects, on_printer)
+    except (TypeError, ValueError, AttributeError):
+        return False
+
+
+def _matches(manifest: Dict[str, Any], objects: Sequence[str],
+             on_printer: bool) -> bool:
     m = manifest.get("match") or {}
     if not m:
         return False
@@ -277,9 +314,22 @@ def _dev_dirs() -> List[str]:
 
 # When pushraker doesn't know where to keep downloads (shouldn't happen:
 # the component or the standalone host sets it on start)
-NO_FOLDER = ("Pushraker doesn't know where to save downloaded harnesses and "
-             "plugins. Restart Pushraker; if this keeps happening, please "
-             "report it with the log")
+NO_FOLDER = "srv.ext.no_folder"
+# A folder an install is writing, and how old (seconds) one is that a
+# power cut left behind
+PART = ".part-"
+PART_AGE = 3600.
+
+
+# In an installed extension's folder: its files' checksums as installed
+AS_INSTALLED = ".installed.json"
+
+
+def _no_net(e: BaseException) -> Any:
+    """Why a download failed, for people: no internet has its own words
+    (a server that answers with an error says what)."""
+    return i18n.t("srv.ext.no_net") if isinstance(
+        e, OSError) and not isinstance(e, urllib.error.HTTPError) else e
 
 
 class Registry:
@@ -303,12 +353,30 @@ class Registry:
         self.version = version
         self.ref = catalog_ref() if catalog is None else ""
         self._modules: Dict[str, ModuleType] = {}
+        # The plugins turned off (Settings › Enable plugin); None: not read
+        self._disabled: Optional[Set[str]] = None
         self._failed: Dict[str, str] = {}
-        # Installed for an earlier version, and this version's copy
-        # couldn't be downloaded (offline after an upgrade): used anyway
+        # pylib()'s first folder: whether this Python can use it
+        self._pylib_fits: Dict[str, bool] = {}
+        # Installed for an earlier version, and this version's copy isn't
+        # here yet (offline after an upgrade): used meanwhile
         self._stale: Dict[str, bool] = {}
-        # One install at a time (standalone: several printers at once)
+        self._stale_said: Set[str] = set()
+        # What is installed and the catalogue: read, changed and written
+        # under it (standalone: several printers at once). Never held
+        # through a download by ensure(), which every printer's start
+        # runs: those take the extension's own lock (_dl_locks), so that
+        # one server that doesn't answer keeps nothing else waiting
         self._lock = threading.RLock()
+        self._dl_locks: Dict[str, Any] = {}
+        # A download that just failed (when, why): not tried again by
+        # the next printer that was waiting for it
+        self._dl_failed: Dict[str, Tuple[float, str]] = {}
+        # A large one being downloaded: how much of it is here, 0 to 1
+        self.downloading: Dict[str, float] = {}
+        # Folders an extension had before it was one (codemirror.take_over):
+        # they go with it
+        self.former: Dict[str, Set[str]] = {}
         # Packages that failed to install: not tried again before this
         self._req_retry: Dict[str, float] = {}
         # Runs pip (the tests replace it)
@@ -319,34 +387,81 @@ class Registry:
     def configure(self, install_dir: str) -> None:
         if install_dir != self.install_dir:
             self.install_dir = install_dir
+            self._disabled = None
         # (before anything reads what's installed; not while an install
-        # is between its two renames)
-        with self._lock:
-            for base in (install_dir, self._third_dir()):
-                try:
-                    for name in os.listdir(base or ""):
-                        if not name.endswith(".old"):
-                            continue
-                        dest = os.path.join(base or "", name[:-4])
-                        if os.path.exists(dest):
-                            # A leftover beside the one in place: gone (a
-                            # plugin removed later came back from it)
-                            shutil.rmtree(dest + ".old", ignore_errors=True)
-                        else:
-                            self._put_back(dest)
-                except OSError:
-                    pass
+        # is between its two renames. Never waited for: this runs on the
+        # event loop, on a printer Moonraker's, and an install can hold
+        # the lock through a whole download. Left for the next time then)
+        if self._lock.acquire(blocking=False):
+            try:
+                self._leftovers(install_dir)
+            finally:
+                self._lock.release()
         self._adopt()
         lib = self.pylib()
         if lib and lib not in sys.path:
             sys.path.append(lib)
 
+    @staticmethod
+    def _on_trial() -> bool:
+        """The version before this one is still kept beside it (putback.py's
+        copy, or install.py's lib.old), to come back if this one doesn't
+        work."""
+        site = os.path.dirname(HERE)
+        return os.path.isdir(os.path.join(site, putback.FOLDER)) or \
+            os.path.isdir(site + ".old")
+
+    def _leftovers(self, install_dir: str) -> None:
+        # (at the start after: the version before, put back, needs them)
+        for ext_id in RETIRED if not self._on_trial() else ():
+            # A plugin there is no longer: its files would only lie there
+            d = os.path.join(install_dir or "", ext_id)
+            if install_dir and os.path.isdir(d) and \
+                    ext_id not in self.bundled:
+                shutil.rmtree(d, ignore_errors=True)
+                shutil.rmtree(d + ".old", ignore_errors=True)
+                logging.info("[pushraker] plugin %s: no longer part of "
+                             "Pushraker, removed", ext_id)
+            if install_dir and ext_id not in self.bundled and \
+                    not os.path.isdir(self._third_dir(ext_id) or ""):
+                # (its settings and its password with it, as when it is
+                # uninstalled; not those of somebody else's by that name)
+                try:
+                    self._forget_versions(ext_id)
+                except OSError:
+                    pass            # (a full disk: at the next start)
+        for base in (install_dir, self._third_dir()):
+            try:
+                for name in os.listdir(base or ""):
+                    if name.startswith(PART):
+                        self._drop_part(os.path.join(base or "", name))
+                        continue
+                    if not name.endswith(".old"):
+                        continue
+                    dest = os.path.join(base or "", name[:-4])
+                    if os.path.exists(dest):
+                        # A leftover beside the one in place: gone (a
+                        # plugin removed later came back from it)
+                        shutil.rmtree(dest + ".old", ignore_errors=True)
+                    else:
+                        self._put_back(dest)
+            except OSError:
+                pass
+
     def pylib(self) -> Optional[str]:
         """Where Python packages a harness needs off the printer go
         (standalone_requires); kept with the harnesses, so they outlast a
-        new Docker container."""
-        return os.path.join(self.install_dir, "_python") \
-            if self.install_dir else None
+        new Docker container. Their compiled parts are for one version of
+        Python: after an upgrade of it they go in a folder of its own,
+        where they are installed again."""
+        if not self.install_dir:
+            return None
+        first = os.path.join(self.install_dir, "_python")
+        if first not in self._pylib_fits:
+            self._pylib_fits[first] = _for_this_python(first)
+        own = first + "-%d.%d" % sys.version_info[:2]
+        return first if self._pylib_fits[first] and \
+            not os.path.isdir(own) else own
 
     def _official_dir(self, ext_id: str) -> Optional[str]:
         return os.path.join(self.install_dir, ext_id) \
@@ -393,14 +508,13 @@ class Registry:
             self.install("moonraker", [])
             d = self.location("moonraker")
         if d is None or not os.path.isfile(os.path.join(d, "pushraker.cfg")):
-            raise RuntimeError("The Moonraker connector isn't here, and "
-                               "couldn't be downloaded")
+            raise RuntimeError(i18n.t("srv.ext.no_connector"))
         return os.path.join(d, "pushraker.cfg")
 
     def location(self, ext_id: str) -> Optional[str]:
         """The folder an extension loads from, or None when it isn't
-        there (or an official one's files don't match this version's
-        checksums)."""
+        there. An official one of an older version counts too; one whose
+        files changed since it was installed doesn't."""
         entry = self.catalog.get(ext_id)
         if entry and self.custom(ext_id):
             # Someone else's version, replacing ours (Third-party)
@@ -411,20 +525,43 @@ class Registry:
                 d = os.path.join(root, folder, ext_id)
                 if os.path.isdir(d):
                     return d
-            for base in SYSTEM_DIRS:
+            for base in SYSTEM_DIRS + (OWN_DIR,):
                 d = os.path.join(base, ext_id)
                 if os.path.isdir(d) and self._verified(entry, d):
                     return d
             d = self._official_dir(ext_id)
-            if d and (self._verified(entry, d) or (
-                    self._stale.get(ext_id) and os.path.isfile(
-                        os.path.join(d, "__init__.py")))):
+            if d and self._verified(entry, d):
+                return d
+            # The package's own, whatever the catalogue says: it came with
+            # this very version. Then an earlier version's copy
+            own = os.path.join(OWN_DIR, ext_id)
+            if os.path.isfile(os.path.join(own, "__init__.py")):
+                return own
+            if d and self._whole(ext_id, d):
+                # An older version than this Pushraker's: it works, and is
+                # used until the newer one is here (missing() asks for it)
+                self._stale[ext_id] = True
                 return d
             return None
         d = self._third_dir(ext_id)
         if d and os.path.isfile(os.path.join(d, "__init__.py")):
             return d
         return None
+
+    def _whole(self, ext_id: str, folder: str) -> bool:
+        """An installed official extension is as it was installed: its
+        files' checksums, noted then (AS_INSTALLED). One from before they
+        were noted: that it's there."""
+        if not os.path.isfile(os.path.join(folder, "__init__.py")):
+            return False
+        try:
+            with open(os.path.join(folder, AS_INSTALLED),
+                      encoding="utf-8") as f:
+                files = json.load(f)
+        except (OSError, ValueError):
+            return not os.path.exists(os.path.join(folder, AS_INSTALLED))
+        return isinstance(files, dict) and self._verified(
+            {"files": files}, folder)
 
     def _verified(self, entry: Dict[str, Any], folder: str) -> bool:
         files = entry.get("files") or {}
@@ -471,14 +608,15 @@ class Registry:
                 json.dump(data, f)
             os.replace(p + ".tmp", p)
         except OSError as e:
-            log.warning("[pushraker] %s: %s", p, e)
+            log.warning("[pushraker] %s: %s", p, i18n.in_english(e))
 
-    def hardware_new(self, key: str,
-                     ids: Optional[Sequence[str]]) -> List[str]:
+    def hardware_new(self, key: str, ids: Optional[Sequence[str]],
+                     unasked: Sequence[str] = ()) -> List[str]:
         """Plugin ids whose hardware a printer (key) has now and didn't
         have when last seen (kept in hardware.json: what it has now, so
         hardware that goes and comes back is new again). A printer not
-        seen before: recorded, nothing new (onboarding asked about it).
+        seen before: recorded, nothing new (onboarding asked about it)
+        but `unasked`, the ones onboarding couldn't have asked about.
         ids None: the printer removed, forgotten."""
         # (each printer's ready runs this in a thread, all at once at
         # start: read, change and write under the lock)
@@ -491,7 +629,8 @@ class Registry:
             else:
                 now = sorted({str(i) for i in ids})
                 new = [i for i in now if i not in was] \
-                    if isinstance(was, list) else []
+                    if isinstance(was, list) else \
+                    [i for i in now if i in set(unasked)]
                 seen[key] = now
             if seen.get(key) != was:
                 self._write_json("hardware.json", seen)
@@ -520,15 +659,18 @@ class Registry:
                     on_printer: bool = True) -> List[Dict[str, Any]]:
         """The official plugins for hardware these objects show (not
         HelixScreen: a screen, found its own way), each {"id", "name",
-        "installed"}: what onboarding a printer offers, and what's
+        "installed", "docs"}: what onboarding a printer offers, and what's
         reported as new hardware later."""
         try:
             return [{"id": i, "name": str(self.catalog[i].get("name") or i),
-                     "installed": bool(self.installed(i))}
+                     "installed": bool(self.installed(i)),
+                     "docs": _docs_url(self.catalog[i], False, self.ref)}
                     for i in self.wanted(objects, on_printer)
                     if self.catalog[i].get("kind") == "plugin"
                     and self.catalog[i].get("match")
                     and i != "helixscreen"
+                    # (turned off on purpose: not offered)
+                    and not self.disabled(i)
                     # One for every printer, already here: nothing to add
                     and not (self.catalog[i].get("global")
                              and self.installed(i))]
@@ -544,7 +686,11 @@ class Registry:
         page suggests it instead."""
         no = self.declined()
         out = []
-        for i in self.wanted(objects, on_printer):
+        # (one for every printer, such as FFmpeg, goes by a camera, not by
+        # what Klipper has: one that's installed is kept up all the same)
+        shared = [i for i, e in self.catalog.items()
+                  if e.get("global") and self._had(i)]
+        for i in dict.fromkeys(self.wanted(objects, on_printer) + shared):
             # (an earlier version's copy, used because this version's
             # couldn't be downloaded, is still to get: tried again)
             if (self.installed(i) and not self._stale.get(i)) or i in no:
@@ -558,6 +704,16 @@ class Registry:
         """Running an earlier version's copy, this version's not
         downloaded yet (it works; it's tried again)."""
         return bool(self._stale.get(ext_id))
+
+    def use_earlier(self, ext_id: str) -> bool:
+        """An earlier version's copy, where there is one, used until this
+        version's is here. Whether there is one."""
+        if not self._had(ext_id):
+            return False
+        if not self._stale.get(ext_id):
+            self._stale[ext_id] = True
+            self.forget(ext_id)
+        return True
 
     def _had(self, ext_id: str) -> bool:
         """An earlier version of this official extension is here (the user
@@ -610,7 +766,7 @@ class Registry:
                     json.dump(sorted(now), f)
                 os.replace(tmp, p)
             except OSError as e:
-                log.warning("[pushraker] %s: %s", p, e)
+                log.warning("[pushraker] %s: %s", p, i18n.in_english(e))
 
     def banner(self, current: Sequence[str], close: bool = False
                ) -> List[str]:
@@ -634,30 +790,82 @@ class Registry:
         file, put it in place. Blocking (network); a failure leaves what
         was there. (Asked for: no longer declined.)"""
         self._set_declined(ext_id, False)
-        with self._lock:
-            self._install(ext_id, log_lines)
+        # (no lock here: _install takes what it needs)
+        self._install(ext_id, log_lines)
 
     def _install(self, ext_id: str, log_lines: Optional[List[str]] = None,
-                 entry: Optional[Dict[str, Any]] = None) -> None:
+                 entry: Optional[Dict[str, Any]] = None,
+                 missing: bool = False) -> bool:
         """entry: the catalogue entry to install when it isn't the
         catalogue's yet (an update: the catalogue changes once the files
         are in place, so the installed version reads as installed while
-        the new one downloads)."""
+        the new one downloads). missing: ensure()'s, which several
+        printers' starts ask for at once: the first downloads it and the
+        others find it there (False); one that couldn't be had isn't
+        waited for again by each of them.
+
+        The registry's lock only puts the files in place. ensure()'s
+        downloads have the extension's own lock around both, and nothing
+        that holds the registry's lock ever waits for that one."""
         lines = log_lines if log_lines is not None else []
         entry = entry or self.catalog.get(ext_id)
         if not entry:
-            raise RuntimeError(f"No official harness or plugin {ext_id!r}")
+            raise RuntimeError(i18n.t("srv.ext.unknown", id=f'{ext_id!r}'))
         if not self.install_dir:
-            raise RuntimeError(NO_FOLDER)
+            raise RuntimeError(i18n.t(NO_FOLDER))
+        # (nothing downloaded to a disk that is almost full)
+        diskroom.need(self.install_dir)
         folder = KINDS[entry["kind"]]
-        got: Dict[str, bytes] = {}
         for name in entry.get("files") or {}:
             # From a downloaded list: never outside its folder
             parts = str(name).replace("\\", "/").split("/")
             if not name or str(name).startswith("/") or ".." in parts \
                     or any(not p for p in parts):
-                raise RuntimeError(f"{ext_id}: a file name that can't be "
-                                   f"used: {name!r}")
+                raise RuntimeError(i18n.t("srv.ext.file_name", id=ext_id,
+                                          file=f'{name!r}'))
+        if not missing:
+            got, program = self._download(ext_id, entry, folder, lines)
+            self._place(ext_id, entry, got, program, lines)
+            return True
+        with self._lock:
+            dl = self._dl_locks.setdefault(ext_id, threading.Lock())
+        with dl:
+            # (waited for another printer's download of it)
+            if self.installed(ext_id) and not self._stale.get(ext_id):
+                return False
+            failed = self._dl_failed.get(ext_id)
+            if failed and time.monotonic() - failed[0] < DL_RETRY:
+                raise RuntimeError(failed[1])
+            try:
+                got, program = self._download(ext_id, entry, folder, lines)
+                self._dl_failed.pop(ext_id, None)
+            except Exception as e:
+                self._dl_failed[ext_id] = (time.monotonic(), str(e))
+                raise
+            self._place(ext_id, entry, got, program, lines)
+        return True
+
+    def _place(self, ext_id: str, entry: Dict[str, Any],
+               got: Dict[str, bytes], program: Optional[Tuple[str, bytes]],
+               lines: List[str]) -> None:
+        """Downloaded files put in place, under the registry's lock."""
+        with self._lock:
+            self._replace(ext_id, self._official_dir(ext_id), got)
+            if program is not None:
+                os.chmod(os.path.join(self._official_dir(ext_id) or "",
+                                      program[0]), 0o755)
+            self._stale.pop(ext_id, None)
+        # (with its version: the same line ends an update)
+        lines.append(i18n.t("srv.ext.installed", name=(
+            f"{entry.get('name', ext_id)} "
+            f"{entry.get('version') or ''}").rstrip()))
+
+    def _download(self, ext_id: str, entry: Dict[str, Any], folder: str,
+                  lines: List[str]
+                  ) -> Tuple[Dict[str, bytes], Optional[Tuple[str, bytes]]]:
+        """An extension's files, each checked, and its program if it has
+        one. Blocking (network); the registry's lock isn't needed."""
+        got: Dict[str, bytes] = {}
         hist: List[Dict[str, Any]] = []
         for name, digest in sorted((entry.get("files") or {}).items()):
             data = None
@@ -676,15 +884,15 @@ class Registry:
                 try:
                     with (self.opener or urllib.request.urlopen)(
                             url, timeout=TIMEOUT) as r:
-                        body = r.read(int(entry.get("size") or 0) * 2
-                                      + 65536)
+                        body = self._read(ext_id, r,
+                                          int(entry.get("size") or 0))
                 except urllib.error.HTTPError as e:
                     if e.code == 404:
                         log.debug("not there (404): %s", url)
                         continue
-                    raise RuntimeError(f"Download failed: {e}") from None
+                    raise RuntimeError(i18n.t("srv.ext.failed", why=_no_net(e))) from None
                 except Exception as e:
-                    raise RuntimeError(f"Download failed: {e}") from None
+                    raise RuntimeError(i18n.t("srv.ext.failed", why=_no_net(e))) from None
                 if hashlib.sha256(body).hexdigest() == digest:
                     data = body
                     break
@@ -701,33 +909,46 @@ class Registry:
                     try:
                         with (self.opener or urllib.request.urlopen)(
                                 url, timeout=TIMEOUT) as r:
-                            body = r.read(int(entry.get("size") or 0) * 2
-                                          + 65536)
+                            body = self._read(ext_id, r,
+                                              int(entry.get("size") or 0))
                         if hashlib.sha256(body).hexdigest() == digest:
                             data = body
                     except Exception:
                         pass
             if data is None:
-                raise RuntimeError(
-                    f"{ext_id}/{name}: no copy matching {entry.get('name') or ext_id} "
-                    f"{entry.get('version') or ''}'s checksum (GitHub may "
-                    "not have it yet: try again in a few minutes)")
+                raise RuntimeError(i18n.t(
+                    "srv.ext.no_copy", file=f"{ext_id}/{name}",
+                    name=entry.get("name") or ext_id,
+                    version=entry.get("version") or ""))
             got[name] = data
         log.info("%s: checksums OK (%d files)", ext_id, len(got))
+        got[AS_INSTALLED] = json.dumps(
+            {k: hashlib.sha256(v).hexdigest() for k, v in got.items()},
+            sort_keys=True).encode()
         # A program built for this kind of computer (the FFmpeg plugin)
         program = self._build(ext_id, entry, lines) \
             if entry.get("builds") is not None else None
         if program is not None:
             got[program[0]] = program[1]
-        self._write(self._official_dir(ext_id), got)
-        if program is not None:
-            os.chmod(os.path.join(self._official_dir(ext_id) or "",
-                                  program[0]), 0o755)
-        self.forget(ext_id)
-        self._stale.pop(ext_id, None)
-        # (with its version: the same line ends an update)
-        lines.append(f"Installed {entry.get('name', ext_id)} "
-                     f"{entry.get('version') or ''}".rstrip())
+        return got, program
+
+    def _read(self, ext_id: str, r: Any, size: int) -> bytes:
+        """One file of an extension of this size in all, no more than an
+        honest one has; how far it is noted when that takes a while."""
+        most = size * 2 + 65536
+        if size < SHOWN_FROM:
+            return bytes(r.read(most))
+        body = b""
+        try:
+            while len(body) < most:
+                piece = r.read(min(16384, most - len(body)))
+                if not piece:
+                    break
+                body += piece
+                self.downloading[ext_id] = min(1., len(body) / size)
+        finally:
+            self.downloading.pop(ext_id, None)
+        return body
 
     def _build(self, ext_id: str, entry: Dict[str, Any],
                lines: List[str]) -> Tuple[str, bytes]:
@@ -738,9 +959,9 @@ class Registry:
         b = (entry.get("builds") or {}).get(key)
         name = str(entry.get("name") or ext_id)
         if not isinstance(b, dict) or not b.get("file"):
-            raise RuntimeError(f"{name}: no build for {build_name(key)} "
-                               f"({sys.platform}, "
-                               f"{__import__('platform').machine()})")
+            raise RuntimeError(i18n.t(
+                "srv.ext.no_build", name=name, computer=build_name(key),
+                system=f"{sys.platform}, {__import__('platform').machine()}"))
         url = RELEASE_URL.format(tag=entry.get("release") or "",
                                  file=b["file"])
         log.debug("downloading %s", url)
@@ -749,9 +970,10 @@ class Registry:
                     url, timeout=TIMEOUT * 4) as r:
                 body = r.read(MAX_BUILD + 1)
         except Exception as e:
-            raise RuntimeError(f"Download failed: {e}") from None
+            raise RuntimeError(i18n.t("srv.ext.failed", why=_no_net(e))) from None
         out = self._unpacked(ext_id, entry, b, body)
-        lines.append(f"{name}: the {build_name(key)} build")
+        lines.append(i18n.t("srv.ext.build", name=name,
+                            computer=build_name(key)))
         return out
 
     @staticmethod
@@ -762,8 +984,8 @@ class Registry:
         name = str(entry.get("name") or ext_id)
         if len(body) > MAX_BUILD or \
                 hashlib.sha256(body).hexdigest() != b.get("sha256"):
-            raise RuntimeError(f"{name}: the {build_name(build_key())} "
-                               "build's checksum doesn't match")
+            raise RuntimeError(i18n.t("srv.ext.build_checksum", name=name,
+                                      computer=build_name(build_key())))
         data = gzip.decompress(body)
         # (a plain file name: never a path out of the plugin's folder)
         program = os.path.basename(str(b.get("program") or ext_id).replace(
@@ -776,14 +998,14 @@ class Registry:
         --from DIR`), held to the same checksums."""
         entry = self.catalog.get(ext_id)
         if not entry:
-            raise RuntimeError(f"No official harness or plugin {ext_id!r}")
+            raise RuntimeError(i18n.t("srv.ext.unknown", id=f'{ext_id!r}'))
         got = {}
         for name, digest in (entry.get("files") or {}).items():
             with open(os.path.join(source_dir, name), "rb") as f:
                 data = f.read()
             if hashlib.sha256(data).hexdigest() != digest:
-                raise RuntimeError(f"{name}: checksum doesn't match "
-                                   f"Pushraker {self.version}")
+                raise RuntimeError(i18n.t("srv.ext.checksum", file=name,
+                                          version=self.version))
             got[name] = data
         program = None
         if entry.get("builds") is not None:
@@ -801,18 +1023,43 @@ class Registry:
                     f") isn't in {source_dir}") from None
             program = self._unpacked(ext_id, entry, b, body)
             got[program[0]] = program[1]
-        self._write(self._official_dir(ext_id), got)
+        self._replace(ext_id, self._official_dir(ext_id), got)
         if program is not None:
             os.chmod(os.path.join(self._official_dir(ext_id) or "",
                                   program[0]), 0o755)
-        self.forget(ext_id)
+
+    def put(self, ext_id: str, files: Dict[str, bytes]) -> None:
+        """An official extension from files that are here already, with
+        their checksums (AS_INSTALLED): an earlier version of it."""
+        with self._lock:
+            self._set_declined(ext_id, False)
+            self._replace(ext_id, self._official_dir(ext_id), files)
+
+    def _stop(self, ext_id: str) -> None:
+        """What a plugin still runs ends (FFmpeg's live video): it is
+        turned off, uninstalled or replaced. forget() has to follow."""
+        stop = getattr(self._modules.get(ext_id), "turned_off", None)
+        if stop is not None:
+            try:
+                stop()
+            except Exception:
+                log.exception("[pushraker] ending what %s runs", ext_id)
+
+    def _replace(self, ext_id: str, dest: Optional[str],
+                 files: Dict[str, bytes]) -> None:
+        """An extension's files put in place of those that are there."""
+        self._stop(ext_id)
+        try:
+            self._write(dest, files)
+        finally:
+            self.forget(ext_id)     # (loaded afresh, the old ones too)
 
     def _write(self, dest: Optional[str], files: Dict[str, bytes]) -> None:
         if not dest:
-            raise RuntimeError(NO_FOLDER)
+            raise RuntimeError(i18n.t(NO_FOLDER))
         parent = os.path.dirname(dest)
         os.makedirs(parent, exist_ok=True)
-        tmp = tempfile.mkdtemp(prefix=".part-", dir=parent)
+        tmp = tempfile.mkdtemp(prefix=PART, dir=parent)
         try:
             # mkdtemp makes it owner-only (0700): readable by everyone, as
             # any installed package is, or Klipper (often another user than
@@ -823,6 +1070,12 @@ class Registry:
                 os.makedirs(os.path.dirname(path), exist_ok=True)
                 with open(path, "wb") as f:
                     f.write(data)
+                    # On the disk before it replaces the version that was
+                    # there: a printer switched off seconds after an update
+                    # otherwise comes back with empty files and no earlier
+                    # version to fall back on
+                    f.flush()
+                    os.fsync(f.fileno())
             old = dest + ".old"
             self._put_back(dest)
             shutil.rmtree(old, ignore_errors=True)
@@ -837,6 +1090,17 @@ class Registry:
         except Exception:
             shutil.rmtree(tmp, ignore_errors=True)
             raise
+
+    @staticmethod
+    def _drop_part(folder: str) -> None:
+        """An install a power cut stopped while writing its files: they go
+        (unless they're recent: another program may be installing now)."""
+        try:
+            recent = abs(time.time() - os.path.getmtime(folder)) < PART_AGE
+        except OSError:
+            return
+        if not recent:
+            shutil.rmtree(folder, ignore_errors=True)
 
     @staticmethod
     def _put_back(dest: str) -> None:
@@ -865,29 +1129,37 @@ class Registry:
                     if harnesses or self.catalog[i].get("kind") != "harness"
                     ] + [
                 i for i in extra if i in self.catalog
-                and not self.installed(i)]
-            for ext_id in list(dict.fromkeys(todo)):
-                lines: List[str] = []
-                try:
-                    self._install(ext_id, lines)
+                and (not self.installed(i) or self._stale.get(i))]
+            todo = list(dict.fromkeys(todo))
+            # (an earlier version's copy: used from now on, not only once
+            # the download failed, which can take minutes)
+            for ext_id in todo:
+                self.use_earlier(ext_id)
+        # (the downloads without the registry's lock: see __init__)
+        for ext_id in todo:
+            lines: List[str] = []
+            try:
+                # (or another printer's download, waited for, just
+                # brought it: this printer has to be picked again too)
+                if self._install(ext_id, lines, missing=True) or (
+                        self.installed(ext_id)
+                        and not self._stale.get(ext_id)):
                     done.append(ext_id)
-                except Exception as e:
-                    d = self._official_dir(ext_id)
-                    if d and os.path.isfile(os.path.join(d, "__init__.py")):
-                        # An earlier version's copy: better than none
-                        # (said and loaded once, not at every retry)
-                        if not self._stale.get(ext_id):
-                            self._stale[ext_id] = True
-                            self.forget(ext_id)
-                            log.warning(
-                                "[pushraker] %s: this version's copy "
-                                "couldn't be downloaded (%s); using the "
-                                "one installed before", ext_id, e)
-                    else:
-                        log.warning("[pushraker] %s not installed: %s",
-                                    ext_id, e)
-                if log_lines is not None:
-                    log_lines.extend(lines)
+            except Exception as e:
+                if self._stale.get(ext_id):
+                    # An earlier version's copy: better than none
+                    # (said once, not at every retry)
+                    if ext_id not in self._stale_said:
+                        self._stale_said.add(ext_id)
+                        log.warning(
+                            "[pushraker] %s: this version's copy "
+                            "couldn't be downloaded (%s); using the "
+                            "one installed before", ext_id, i18n.in_english(e))
+                else:
+                    log.warning("[pushraker] %s not installed: %s",
+                                ext_id, i18n.in_english(e))
+            if log_lines is not None:
+                log_lines.extend(lines)
         return done
 
     def ensure_requirements(self, objects: Sequence[str],
@@ -927,7 +1199,7 @@ class Registry:
                 continue
             lib = self.pylib()
             os.makedirs(lib, exist_ok=True)
-            lines.append(f"Installing {spec} (needed off the printer)")
+            lines.append(i18n.t("srv.ext.need", name=spec))
             cmd = [sys.executable, "-m", "pip", "install",
                    "--disable-pip-version-check", "--progress-bar", "off",
                    "--target", lib, spec]
@@ -939,25 +1211,29 @@ class Registry:
                     r = subprocess.run(
                         cmd, stdout=subprocess.PIPE,
                         stderr=subprocess.STDOUT, timeout=900,
-                        preexec_fn=lowprio.preexec)
+                        **lowprio.started())
                     out = r.stdout.decode("utf-8", "replace").splitlines()
                     lines.extend("  " + x for x in out
                                  if x.strip() and not x.startswith(
                                      ("  Using cached", "Requirement")))
                     ok = r.returncode == 0
             except Exception as e:
-                lines.append(f"Failed: {e}")
+                lines.append(i18n.t("srv.ext.need_failed", why=e))
                 ok = False
             if ok:
                 importlib.invalidate_caches()
                 if lib not in sys.path:
                     sys.path.append(lib)
                 done.append(spec)
-                lines.append(f"Installed {spec}")
+                first = os.path.join(self.install_dir, "_python")
+                if not self._pylib_fits.get(first, True):
+                    # (what the Python before used)
+                    shutil.rmtree(first, ignore_errors=True)
+                lines.append(i18n.t("srv.ext.need_done", name=spec))
                 log.info("[pushraker] installed %s for %s", spec, ext_id)
             else:
                 self._req_retry[spec] = time.time() + 3600
-                lines.append(f"{spec} not installed")
+                lines.append(i18n.t("srv.ext.need_missing", name=spec))
                 log.warning("[pushraker] %s (for %s) not installed",
                             spec, ext_id)
         return done
@@ -970,18 +1246,18 @@ class Registry:
         No checksum: at the user's own risk. Returns the ids installed."""
         m = GITHUB_RE.match(url.strip())
         if not m:
-            raise RuntimeError("Give a GitHub repository's address, "
-                               "https://github.com/<owner>/<repo>")
+            raise RuntimeError(i18n.t("srv.ext.repo.address"))
         owner, repo, ref = m.group(1), m.group(2), m.group(3) or "HEAD"
         src = f"https://codeload.github.com/{owner}/{repo}/tar.gz/{ref}"
         opener = opener or self.opener or urllib.request.urlopen
+        diskroom.need(self.install_dir or "")
         try:
             with opener(src, timeout=TIMEOUT) as r:
                 blob = r.read(MAX_REPO_BYTES + 1)
         except Exception as e:
-            raise RuntimeError(f"Download failed: {e}") from None
+            raise RuntimeError(i18n.t("srv.ext.failed", why=_no_net(e))) from None
         if len(blob) > MAX_REPO_BYTES:
-            raise RuntimeError("The repository is over 5 MB")
+            raise RuntimeError(i18n.t("srv.ext.repo.big"))
         return self._install_third(blob, _safe_extract,
                                    {"url": url.strip(), "ref": ref},
                                    replace)
@@ -992,10 +1268,11 @@ class Registry:
         (Plugins › Upload): laid out as a repository (harness.json or
         plugin.json at its root or one folder down). A printer's
         connector never comes this way. At the user's own risk."""
+        diskroom.need(self.install_dir or "")
         if len(blob) > MAX_REPO_BYTES:
-            raise RuntimeError("The file is over 5 MB")
+            raise RuntimeError(i18n.t("srv.ext.file_big"))
         if not blob.startswith(b"PK"):
-            raise RuntimeError("Not a .zip file")
+            raise RuntimeError(i18n.t("srv.ext.file_zip"))
         return self._install_third(blob, _safe_unzip,
                                    {"file": os.path.basename(name)[:120]},
                                    replace)
@@ -1005,7 +1282,7 @@ class Registry:
                        ) -> List[str]:
         base = self._third_dir()
         if not base:
-            raise RuntimeError(NO_FOLDER)
+            raise RuntimeError(i18n.t(NO_FOLDER))
         with self._lock, tempfile.TemporaryDirectory() as tmp:
             extract(blob, tmp)
             # Not the user's: what a Mac's "Compress" adds beside them
@@ -1013,18 +1290,19 @@ class Registry:
             root = os.path.join(tmp, tops[0]) if len(tops) == 1 else tmp
             found = _find_manifests(root)
             if not found:
-                raise RuntimeError("No harness.json or plugin.json in it")
+                raise RuntimeError(i18n.t("srv.ext.third.none"))
             installed = []
             # All of them checked before any is installed: never half
             for folder, man in found:
                 ext_id = man["id"]
                 if ext_id in RESERVED:
-                    raise RuntimeError(f"{ext_id!r} can't be an id")
+                    raise RuntimeError(i18n.t("srv.ext.third.id",
+                                              id=f'{ext_id!r}'))
                 if ext_id in self.catalog and \
                         not self.updatable(self.catalog[ext_id]):
                     # A connector: only Pushraker's own, ever
-                    raise RuntimeError(f"{ext_id!r} is a connector; only "
-                                       "Pushraker's own are used")
+                    raise RuntimeError(i18n.t("srv.ext.third.connector",
+                                              id=f'{ext_id!r}'))
                 if ext_id in self.catalog and not replace:
                     # Asked first: it takes the official one's place
                     now = self.manifest(ext_id) if self.custom(ext_id) \
@@ -1037,8 +1315,8 @@ class Registry:
                 if man.get("connector") == ext_id:
                     # How Pushraker talks to a kind of printer: only the
                     # official ones
-                    raise RuntimeError(f"{ext_id!r} is a connector; only "
-                                       "Pushraker's own are used")
+                    raise RuntimeError(i18n.t("srv.ext.third.connector",
+                                              id=f'{ext_id!r}'))
             for folder, man in found:
                 ext_id = man["id"]
                 files = {}
@@ -1050,8 +1328,7 @@ class Registry:
                             files[rel] = f.read()
                 files[".source.json"] = json.dumps(dict(
                     source, installed=int(time.time()))).encode()
-                self._write(os.path.join(base, ext_id), files)
-                self.forget(ext_id)
+                self._replace(ext_id, os.path.join(base, ext_id), files)
                 installed.append(ext_id)
             return installed
 
@@ -1089,7 +1366,8 @@ class Registry:
         """This Pushraker is new enough for a plugin's entry."""
         need = str(entry.get("requires_pushraker") or "")
         try:
-            return not need or not newer(need, self.version)
+            return not need or versions.key(need) <= versions.key(
+                self.version)
         except ValueError:
             return False
 
@@ -1159,9 +1437,9 @@ class Registry:
                     url, timeout=TIMEOUT) as r:
                 raw = r.read(MAX_CATALOG + 1)
         except Exception as e:
-            raise RuntimeError(f"Couldn't check: {e}") from None
+            raise RuntimeError(i18n.t("srv.ext.check.failed", why=_no_net(e))) from None
         if len(raw) > MAX_CATALOG:
-            raise RuntimeError("Couldn't check: the list is too large")
+            raise RuntimeError(i18n.t("srv.ext.check.large"))
         try:
             data = json.loads(raw.decode("utf-8"))
             found = {e["id"]: e for e in data.get("extensions") or []
@@ -1169,7 +1447,7 @@ class Registry:
                      and ID_RE.match(str(e.get("id")))
                      and e["id"] in self.bundled}
         except (ValueError, KeyError, AttributeError):
-            raise RuntimeError("Couldn't check: the list can't be read") \
+            raise RuntimeError(i18n.t("srv.ext.check.odd")) \
                 from None
         with self._lock:
             st = self._state()
@@ -1187,13 +1465,15 @@ class Registry:
         old = self.catalog.get(ext_id)
         if not self.updatable(new) or not self.updatable(old) or \
                 new.get("kind") != old.get("kind"):
-            raise RuntimeError(f"No update for {ext_id}")
+            raise RuntimeError(i18n.t("srv.ext.update.none", id=ext_id))
         if not newer(new.get("version"), old.get("version")):
-            raise RuntimeError(f"{old.get('name', ext_id)} is up to date")
+            raise RuntimeError(i18n.t("srv.ext.update.current",
+                                      name=old.get('name', ext_id)))
         if not self.compatible(new):
             raise RuntimeError(
-                f"{new.get('name', ext_id)} {new.get('version')} needs "
-                f"Pushraker {new.get('requires_pushraker')} or newer")
+                i18n.t("srv.ext.update.needs", name=new.get('name', ext_id),
+                       version=new.get('version'),
+                       pushraker=new.get('requires_pushraker')))
         with self._lock:
             entry = dict(new, adopted=True)
             self._install(ext_id, log_lines, entry)
@@ -1230,15 +1510,15 @@ class Registry:
                     url, timeout=TIMEOUT) as r:
                 raw = r.read(MAX_HISTORY + 1)
         except Exception as e:
-            raise RuntimeError(f"Couldn't get the versions: {e}") from None
+            raise RuntimeError(i18n.t("srv.ext.versions.failed", why=_no_net(e))) from None
         if len(raw) > MAX_HISTORY:
-            raise RuntimeError("Couldn't get the versions: too large")
+            raise RuntimeError(i18n.t("srv.ext.versions.large"))
         try:
             return [v for v in json.loads(raw.decode("utf-8"))["versions"]
                     if self.updatable(v) and v.get("commit")
                     and ID_RE.match(str(v.get("id")))]
         except (ValueError, KeyError, TypeError):
-            raise RuntimeError("Couldn't read the versions") from None
+            raise RuntimeError(i18n.t("srv.ext.versions.odd")) from None
 
     def versions(self, ext_id: str) -> List[Dict[str, Any]]:
         """Every version of an official harness or plugin there has been,
@@ -1255,7 +1535,7 @@ class Registry:
                         "ok": self.compatible(v),
                         "current": str(v.get("version")) == now
                         and not self.custom(ext_id)})
-        out.sort(key=lambda v: _vkey(v["version"]), reverse=True)
+        out.sort(key=lambda v: versions.order(v["version"]), reverse=True)
         return out
 
     def install_version(self, ext_id: str, version: str,
@@ -1265,16 +1545,18 @@ class Registry:
         (no update notifications for it) until the user lets go."""
         old = self.catalog.get(ext_id)
         if not self.updatable(old):
-            raise RuntimeError(f"No other versions of {ext_id}")
+            raise RuntimeError(i18n.t("srv.ext.versions.none", id=ext_id))
         pick = next((v for v in self._history() if v["id"] == ext_id
                      and str(v.get("version")) == str(version)), None)
         if pick is None or pick.get("kind") != old.get("kind"):
-            raise RuntimeError(f"{old.get('name', ext_id)} {version} "
-                               "isn't in the list")
+            raise RuntimeError(i18n.t("srv.ext.versions.unlisted",
+                                      name=old.get('name', ext_id),
+                                      version=version))
         if not self.compatible(pick):
             raise RuntimeError(
-                f"{pick.get('name', ext_id)} {version} needs Pushraker "
-                f"{pick.get('requires_pushraker')} or newer")
+                i18n.t("srv.ext.versions.needs", name=pick.get('name', ext_id),
+                       version=version,
+                       pushraker=pick.get('requires_pushraker')))
         # The newest there is (of every version known, Pushraker's own
         # and the newest list's too): not held, updates go on
         known = [str(v.get("version")) for v in self._history()
@@ -1319,7 +1601,8 @@ class Registry:
         with self._lock:
             st = self._state()
             if ext_id not in (st.get("held") or {}):
-                raise RuntimeError(f"{ext_id} isn't held at a version")
+                raise RuntimeError(i18n.t("srv.ext.versions.not_held",
+                                          id=ext_id))
             was = self.catalog.get(ext_id)
             st["held"].pop(ext_id)
             # The newest known: an update read by Check for updates, when
@@ -1358,14 +1641,70 @@ class Registry:
             st["auto_off"] = off
             self._save_state(st)
 
+    def can_disable(self, ext_id: str) -> bool:
+        """A plugin that does something here. Not HelixScreen: it only
+        puts Pushraker on a printer's screen."""
+        return ext_id != "helixscreen" and \
+            (self.manifest(ext_id) or {}).get("kind") == "plugin"
+
+    def disabled(self, ext_id: str) -> bool:
+        """Turned off by the user (Enable plugin): installed, with all its
+        settings, but as if it weren't there."""
+        if self._disabled is None:
+            off = self._state().get("disabled")
+            self._disabled = {str(i) for i in off} \
+                if isinstance(off, list) else set()
+        return ext_id in self._disabled and self.can_disable(ext_id)
+
+    def set_enabled(self, ext_id: str, on: bool) -> None:
+        if not self.installed(ext_id) or not self.can_disable(ext_id):
+            raise RuntimeError(i18n.t("srv.ext.no_switch", id=ext_id))
+        with self._lock:
+            st = self._state()
+            off = [i for i in st.get("disabled") or [] if i != ext_id]
+            st["disabled"] = off if on else off + [ext_id]
+            self._save_state(st)
+            self._disabled = None
+        if not on:
+            self._stop(ext_id)
+        self.forget(ext_id)
+
     def options(self, ext_id: str) -> Dict[str, Any]:
         """A plugin's own settings (its manifest's "options"), as chosen,
-        else their defaults."""
+        else their defaults. A secret one is always "" here (secret())."""
         man = self.manifest(ext_id) or self.catalog.get(ext_id) or {}
         chosen = (self._state().get("options") or {}).get(ext_id) or {}
-        return {str(o.get("id")): chosen.get(str(o.get("id")),
-                                             o.get("default"))
+        return {str(o.get("id")): "" if o.get("type") == "secret"
+                else chosen.get(str(o.get("id")), o.get("default"))
                 for o in man.get("options") or [] if o.get("id")}
+
+    def secret(self, ext_id: str, key: str) -> str:
+        """A plugin's secret setting ("": none stored)."""
+        return str((self._secrets().get(ext_id) or {}).get(key) or "")
+
+    def _secrets(self) -> Dict[str, Dict[str, str]]:
+        got = self._read_json(SECRETS_FILE, {})
+        return {k: v for k, v in got.items() if isinstance(v, dict)}
+
+    def _save_secrets(self, all_: Dict[str, Dict[str, str]]) -> None:
+        """Whole or not at all, never readable by others; no file when
+        there is nothing to keep."""
+        if not self.install_dir:
+            return
+        path = os.path.join(self.install_dir, SECRETS_FILE)
+        if not any(all_.values()):
+            if os.path.exists(path):
+                os.remove(path)
+            return
+        os.makedirs(self.install_dir, exist_ok=True)
+        tmp = path + ".tmp"
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(all_, f)
+            wholefile.to_disk(f)
+        os.replace(tmp, path)
 
     def set_option(self, ext_id: str, key: str, value: Any) -> None:
         """One of a plugin's own settings chosen (its Settings). Only one
@@ -1373,14 +1712,52 @@ class Registry:
         man = self.manifest(ext_id) or self.catalog.get(ext_id) or {}
         decl = {str(o.get("id")): o for o in man.get("options") or []}
         if key not in decl:
-            raise RuntimeError(f"{ext_id} has no setting {key}")
-        if decl[key].get("type", "bool") == "bool":
+            raise RuntimeError(i18n.t("srv.ext.no_option", id=ext_id,
+                                      setting=key))
+        kind = decl[key].get("type", "bool")
+        if kind == "bool":
             value = bool(value)
+        elif kind in ("address", "secret"):
+            # (as the plugin itself wants it; what it can't use is refused)
+            clean = getattr(self.module(ext_id), "clean_option", None)
+            value = clean(key, value) if clean else str(value or "").strip()
+        elif kind == "own":
+            value = str(value or "")[:253]
+        elif kind == "printers":
+            # {printer: which of the server's it is}: only what is named
+            # changes
+            value = {str(k)[:80]: v for k, v in value.items()
+                     if v == "none" or isinstance(v, int)
+                     and not isinstance(v, bool) or v == ""} \
+                if isinstance(value, dict) else {}
         with self._lock:
+            if kind == "secret":
+                every = self._secrets()
+                own = {k: v for k, v in (every.get(ext_id) or {}).items()
+                       if k != key}
+                every[ext_id] = dict(own, **({key: value} if value else {}))
+                self._save_secrets(every)
+                return
             st = self._state()
             opts = dict(st.get("options") or {})
             mine = dict(opts.get(ext_id) or {})
+            if kind == "address" and value != (
+                    mine.get(key) or decl[key].get("default") or ""):
+                # Another server: what was entered for the one before (its
+                # token, which of its printers is which) stays behind
+                every = self._secrets()
+                if every.pop(ext_id, None):
+                    self._save_secrets(every)
+                for k, o in decl.items():
+                    if o.get("type") == "printers":
+                        mine.pop(k, None)
+            elif kind == "printers":
+                value = {k: v for k, v in dict(
+                    mine.get(key) or {}, **value).items() if v != ""}
             mine[key] = value
+            if value == decl[key].get("default"):
+                # (at its default: follows a later version's)
+                del mine[key]
             opts[ext_id] = mine
             st["options"] = opts
             self._save_state(st)
@@ -1411,8 +1788,14 @@ class Registry:
                 if ext_id in (st.get(k) or {}):
                     st[k].pop(ext_id)
                     hit = True
+            if ext_id in (st.get("disabled") or []):
+                st["disabled"] = [i for i in st["disabled"] if i != ext_id]
+                self._disabled, hit = None, True
             if hit:
                 self._save_state(st)
+            every = self._secrets()
+            if every.pop(ext_id, None):
+                self._save_secrets(every)
             if ext_id in self.bundled:
                 self.catalog[ext_id] = self.bundled[ext_id]
 
@@ -1421,26 +1804,39 @@ class Registry:
             return
         if self.custom(ext_id):
             # Someone else's version: gone, Pushraker's own back
-            shutil.rmtree((self._third_dir(ext_id) or "") + ".old",
-                          ignore_errors=True)
-            shutil.rmtree(self._third_dir(ext_id) or "")
-            self.forget(ext_id)
+            self._stop(ext_id)
+            try:
+                shutil.rmtree((self._third_dir(ext_id) or "") + ".old",
+                              ignore_errors=True)
+                shutil.rmtree(self._third_dir(ext_id) or "")
+            finally:
+                self.forget(ext_id)
+            if not self.installed(ext_id):
+                # (ours was never here: nothing is left to have the
+                # settings and the token it was given)
+                self._forget_versions(ext_id)
             return
         if (self.catalog.get(ext_id) or {}).get("kind") == "plugin":
             self._set_declined(ext_id, True)
+        self._stop(ext_id)
         self._forget_versions(ext_id)
-        for d in (self._official_dir(ext_id), self._third_dir(ext_id)):
-            if d and ext_id and ID_RE.match(ext_id):
-                shutil.rmtree(d + ".old", ignore_errors=True)
-                if os.path.isdir(d):
-                    shutil.rmtree(d)
-        self.forget(ext_id)
+        try:
+            for d in self.former.pop(ext_id, ()):
+                shutil.rmtree(d, ignore_errors=True)
+            for d in (self._official_dir(ext_id), self._third_dir(ext_id)):
+                if d and ext_id and ID_RE.match(ext_id):
+                    shutil.rmtree(d + ".old", ignore_errors=True)
+                    if os.path.isdir(d):
+                        shutil.rmtree(d)
+        finally:
+            self.forget(ext_id)
 
     # -- loading --
 
     def forget(self, ext_id: str) -> None:
         self._modules.pop(ext_id, None)
         self._failed.pop(ext_id, None)
+        i18n.release(ext_id)
         # (its own modules with it: a plugin of several files otherwise
         # ran its new __init__ with the old ones until a restart)
         name = _module_name(ext_id)
@@ -1449,7 +1845,10 @@ class Registry:
             sys.modules.pop(k, None)
 
     def module(self, ext_id: str) -> Optional[ModuleType]:
-        """An installed extension's module (imported once), or None."""
+        """An installed extension's module (imported once), or None (one
+        that is turned off isn't loaded either)."""
+        if self.disabled(ext_id):
+            return None
         if ext_id in self._modules:
             return self._modules[ext_id]
         if ext_id in self._failed:
@@ -1466,9 +1865,12 @@ class Registry:
                 raise ImportError("no module")
             mod = importlib.util.module_from_spec(spec)
             sys.modules[name] = mod
+            # (its own texts in other languages: its locales folder)
+            i18n.register(ext_id, folder)
             spec.loader.exec_module(mod)
-        except Exception as e:
+        except (Exception, SystemExit) as e:    # (one that calls exit())
             sys.modules.pop(name, None)
+            i18n.release(ext_id)
             self._failed[ext_id] = f"{type(e).__name__}: {e}"
             log.exception("[pushraker] loading %s", ext_id)
             return None
@@ -1534,6 +1936,25 @@ class Registry:
             return self.third_party().get(ext_id) or self.catalog[ext_id]
         return self.catalog.get(ext_id) or self.third_party().get(ext_id)
 
+    def text(self, ext_id: str, man: Dict[str, Any], field: str,
+             english: Any) -> str:
+        """A manifest's text (its description, say) in Pushraker's
+        language, else the manifest's English. An official one's
+        translations are in the catalogue (tools/catalog.py): it is
+        listed before it's downloaded. A third-party one's are in its own
+        locales folder. Its key: <id>.manifest.<field>."""
+        english, lang = str(english or ""), i18n.saying()
+        if not english or lang == i18n.ENGLISH:
+            return english
+        key = f"{ext_id}.manifest.{field}"
+        if man.get("third_party"):
+            i18n.register(ext_id, self._third_dir(ext_id) or "")
+            return i18n.extension(ext_id)(key, english)
+        got: Any = man.get("translations")
+        for k in (lang, key):
+            got = got.get(k) if isinstance(got, dict) else None
+        return got if isinstance(got, str) and got else english
+
     def events(self) -> List[str]:
         """Moonraker events the harnesses report faults on, from the
         manifests (listened for before any harness is loaded)."""
@@ -1554,9 +1975,13 @@ class Registry:
             cov = man.get("covers") if man.get("kind") == "harness" \
                 and man.get("connector") == ext_id else None
             if isinstance(cov, dict) and cov.get("name"):
-                out.append({"id": ext_id, "name": str(cov["name"]),
+                out.append({"id": ext_id, "name": self.text(
+                                ext_id, man, "covers.name", cov["name"]),
                             "connector": CONNECTOR_LABELS.get(ext_id, ""),
-                            "models": list(cov.get("models") or []),
+                            "models": [self.text(
+                                ext_id, man, f"covers.models.{n}", m)
+                                for n, m in enumerate(
+                                    cov.get("models") or [], 1)],
                             "experimental": list(cov.get("experimental")
                                                  or [])})
             if not self.updatable(man) or man.get("kind") != "harness" \
@@ -1591,8 +2016,11 @@ class Registry:
                 "replaces": str(self.catalog[ext_id].get("name") or ext_id)
                 if self.custom(ext_id) else "",
                 "held": bool(man.get("held")),
-                "description": man.get("description") or "",
-                "url": man.get("url") or "",
+                "description": self.text(ext_id, man, "description",
+                                         man.get("description")),
+                # (a web address only: the page makes a link of it)
+                "url": str(man.get("url") or "") if re.match(
+                    r"https?://", str(man.get("url") or ""), re.I) else "",
                 "rows": list(man.get("rows") or []),
                 "third_party": bool(man.get("third_party")),
                 # Not yet proven on enough printers: marked [experimental]
@@ -1606,18 +2034,30 @@ class Registry:
                 "matchable": bool(man.get("match")),
                 # What's left to do once it's installed (shown next to
                 # "Installed")
-                "note": str(man.get("installed_note") or ""),
-                "docs": _docs_url(man, bool(man.get("third_party"))),
+                "note": self.text(ext_id, man, "installed_note",
+                                  man.get("installed_note")),
+                "docs": _docs_url(man, bool(man.get("third_party")),
+                                  self.ref),
                 "error": self._failed.get(ext_id),
                 "size": man.get("size"),
                 # "2.0 MB": next to the version offered (its build for
                 # this computer included)
                 "size_text": size_text(ext_id),
                 "global": bool(man.get("global")),
+                # Enable plugin: None, it has no such switch
+                "enabled": not self.disabled(ext_id)
+                if self.can_disable(ext_id) else None,
                 # Its own settings (its Settings): each declared one, with
                 # its value now
+                # (a secret one: only whether it's stored)
                 "options": [dict(o, value=self.options(ext_id).get(
-                    str(o.get("id")))) for o in man.get("options") or []],
+                    str(o.get("id"))), **({"has": bool(self.secret(
+                        ext_id, str(o.get("id"))))}
+                        if o.get("type") == "secret" else {}), **{
+                        k: self.text(ext_id, man,
+                                     f"options.{o.get('id')}.{k}", o[k])
+                        for k in ("label", "info") if o.get(k)})
+                    for o in man.get("options") or []],
                 # A plugin built for each kind of computer: this one's
                 "build": build_name(build_key())
                 if man.get("builds") is not None else "",
@@ -1630,7 +2070,8 @@ def _module_name(ext_id: str) -> str:
     return f"pushraker_ext_{ext_id}"
 
 
-def _docs_url(man: Dict[str, Any], third_party: bool) -> str:
+def _docs_url(man: Dict[str, Any], third_party: bool,
+              ref: Optional[str] = None) -> str:
     """An extension's guide: an official one's "docs" is a page of ours
     and its anchor; a third-party one's must be a full https address."""
     d = str(man.get("docs") or "")
@@ -1638,7 +2079,8 @@ def _docs_url(man: Dict[str, Any], third_party: bool) -> str:
         return ""
     if d.startswith("https://"):
         return d
-    return "" if third_party or "/" in d or ".." in d else DOCS_BASE + d
+    return "" if third_party or "/" in d or ".." in d \
+        else docs_address("docs/" + d, ref)
 
 
 def _read_manifest(folder: str) -> Optional[Dict[str, Any]]:
@@ -1665,7 +2107,14 @@ def _shaped(man: Dict[str, Any]) -> Dict[str, Any]:
     for key in ("match", "builds", "files"):
         if key in man and not isinstance(man[key], dict):
             man.pop(key)
-    for key in ("rows", "models", "experimental", "printer_changes"):
+    if "match" in man:
+        man["match"] = {
+            k: [x for x in v if isinstance(x, str)]
+            if isinstance(v, list) else v
+            for k, v in man["match"].items()
+            if isinstance(v, bool if k == "any" else list)}
+    for key in ("rows", "models", "experimental", "printer_changes",
+                "hardware", "events"):
         # (experimental: a plugin's is yes or no, a harness's the models)
         if key in man and not (key == "experimental"
                                and isinstance(man[key], bool)):
@@ -1674,7 +2123,7 @@ def _shaped(man: Dict[str, Any]) -> Dict[str, Any]:
     if "standalone_requires" in man:
         man["standalone_requires"] = [
             r for r in man["standalone_requires"]
-            if isinstance(r, (dict, str))] \
+            if isinstance(r, dict)] \
             if isinstance(man["standalone_requires"], list) else []
     if "options" in man:
         man["options"] = [o for o in man["options"]
@@ -1719,12 +2168,12 @@ def _safe_extract(blob: bytes, dest: str) -> None:
             name = member.name
             count += 1
             if count > MAX_ENTRIES:
-                raise RuntimeError("The repository has too many files")
+                raise RuntimeError(i18n.t("srv.ext.repo.files"))
             total += max(0, member.size)
             if total > MAX_UNPACKED:
-                raise RuntimeError("The repository unpacks to over 20 MB")
+                raise RuntimeError(i18n.t("srv.ext.repo.unpacked"))
             if name.startswith("/") or ".." in name.split("/"):
-                raise RuntimeError(f"Unsafe path in the download: {name}")
+                raise RuntimeError(i18n.t("srv.ext.repo.path", file=name))
             if member.isdir():
                 os.makedirs(os.path.join(dest, name), exist_ok=True)
             elif member.isfile():
@@ -1744,15 +2193,15 @@ def _safe_unzip(blob: bytes, dest: str) -> None:
     total = 0
     with zipfile.ZipFile(io.BytesIO(blob)) as z:
         if len(z.infolist()) > MAX_ENTRIES:
-            raise RuntimeError("The file has too many files in it")
+            raise RuntimeError(i18n.t("srv.ext.zip.files"))
         for info in z.infolist():
             name = info.filename
             total += max(0, info.file_size)
             if total > MAX_UNPACKED:
-                raise RuntimeError("The file unpacks to over 20 MB")
+                raise RuntimeError(i18n.t("srv.ext.zip.unpacked"))
             if name.startswith("/") or "\\" in name \
                     or ".." in name.split("/"):
-                raise RuntimeError(f"Unsafe path in the file: {name}")
+                raise RuntimeError(i18n.t("srv.ext.zip.path", file=name))
             # A link (its mode says so) is skipped
             if (info.external_attr >> 16) & 0o170000 == 0o120000:
                 continue
@@ -1856,8 +2305,16 @@ def harness_line(harness: str, connector: str) -> str:
         if harness and not is_connector(harness) else None
     if entry:
         v = entry.get("version")
-        return f"Harness: {entry.get('name') or harness}" + \
+        return i18n.t("srv.ext.harness", name=entry.get('name') or harness) + \
             (f" {v}" if v else "")
-    return ("No harness: the generic Bambu Lab connector"
+    return (i18n.t("srv.ext.harness_bambu")
             if connector == "bambu" else
-            "No harness: the generic Moonraker connector (Klipper)")
+            i18n.t("srv.ext.harness_elegoo")
+            if connector == "elegoo" else
+            i18n.t("srv.ext.harness_anycubic")
+            if connector == "anycubic" else
+            i18n.t("srv.ext.harness_marlin")
+            if connector == "marlin" else
+            i18n.t("srv.ext.harness_prusa")
+            if connector == "prusa" else
+            i18n.t("srv.ext.harness_moonraker"))

@@ -19,7 +19,7 @@
 # image inside the embed.
 #
 # With the status card on (discord_card), the component hands over the
-# printer's state for each message (hold_card) and the embed gets fields:
+# printer's state for each message (carry_card) and the embed gets fields:
 #
 #   Status | Extruder | Bed
 #   Progress ██████░░░░ 60%                      (during a print)
@@ -36,11 +36,13 @@ import json
 import logging
 import datetime
 import os
+import re
 import threading
 from typing import Any, Dict, List, Optional, Tuple
 
 import requests
-from apprise.decorators import notify
+
+from . import compat, i18n, services
 
 API = "https://discord.com/api/v10"
 USER_AGENT = ("DiscordBot (https://github.com/paxx12-snapmaker-u1/"
@@ -57,24 +59,23 @@ TEXT_MAX = 4096
 # Error codes: https://discord.com/developers/docs/topics/opcodes-and-status-codes
 CANNOT_DM = 50007
 UNKNOWN_WEBHOOK = 10015
+NEEDS_THREAD = 220001
 SUPPRESS_NOTIFICATIONS = 1 << 12
 FIELD_VALUE_MAX = 1024
-# The status card: each printer state's label and color
+# The status card: each printer state's sign, text (its key: i18n.py) and
+# color
 CARD_STATES = {
-    "printing": ("🖨️ Printing", 0x00FF00),
-    "paused": ("⏸️ Paused", 0xF39C12),
-    "complete": ("✅ Complete", 0x00FF00),
-    "cancelled": ("🚫 Cancelled", 0x95A5A6),
-    "error": ("❌ Error", COLOURS["failure"]),
-    "standby": ("✅ Ready", 0x3498DB),
+    "printing": ("🖨️", "srv.cmp.card.printing", 0x00FF00),
+    "paused": ("⏸️", "srv.cmp.card.paused", 0xF39C12),
+    "complete": ("✅", "srv.cmp.card.complete", 0x00FF00),
+    "cancelled": ("🚫", "srv.cmp.card.cancelled", 0x95A5A6),
+    "error": ("❌", "srv.cmp.card.error", COLOURS["failure"]),
+    "standby": ("✅", "srv.cmp.card.ready", 0x3498DB),
 }
 
 _dm_channels: Dict[Tuple[str, str], str] = {}
-# Status cards waiting to be sent, by the message's title: the component
-# sets one before Apprise sends and takes it back after
-_cards: Dict[str, Dict[str, Any]] = {}
-_holds: Dict[str, int] = {}
-_cards_lock = threading.Lock()
+# The status card of the message this thread is sending (carry_card)
+_sending = threading.local()
 log = logging.getLogger("apprise")
 
 
@@ -88,6 +89,23 @@ def escape(text: str) -> str:
 
 def link(name: str, url: str) -> str:
     return f"[{escape(name)}]({url.replace(')', '%29').replace(' ', '%20')})"
+
+
+def with_links(text: str, links: str) -> str:
+    """The text (escaped already) and its links under it, within an
+    embed's limit: escaping makes a text longer (a \\ before each _ of a
+    file name), and what was over was cut off the end, the links first.
+    The text is shortened instead, at a line's end where one is near."""
+    tail = "\n\n" + links if links else ""
+    if len(text) + len(tail) <= TEXT_MAX:
+        return text + tail
+    cut = text[:max(0, TEXT_MAX - len(tail) - 1)]
+    line = cut.rfind("\n")
+    if line > len(cut) - 300:
+        cut = cut[:line]
+    elif (len(cut) - len(cut.rstrip("\\"))) % 2:
+        cut = cut[:-1]          # (not half of an escaped character)
+    return cut.rstrip() + "…" + tail
 
 
 def _why(e: Exception) -> str:
@@ -104,9 +122,13 @@ def _why(e: Exception) -> str:
 def _error(r: requests.Response) -> Tuple[int, str]:
     try:
         data = r.json()
-        return int(data.get("code") or 0), str(data.get("message") or "")
+        code = int(data.get("code") or 0)
+        # (its words only with a number of Discord's own: what something in
+        # between answers can have the webhook's address in it, and this
+        # goes to the log)
+        return code, str(data.get("message") or "") if code else ""
     except (ValueError, AttributeError, TypeError):
-        return 0, (r.text or "")[:200]
+        return 0, ""
 
 
 def _post(url: str, headers: Dict[str, str], payload: Dict[str, Any],
@@ -138,36 +160,32 @@ def _post(url: str, headers: Dict[str, str], payload: Dict[str, Any],
             files={"files[0]": (name, f, mime)})
 
 
-def hold_card(title: str, card: Dict[str, Any]) -> None:
-    """The status card for the next message with this title."""
-    with _cards_lock:
-        # Held once for each Discord destination the message goes to:
-        # the first one done mustn't take the card from the others
-        if _cards.get(title) is card:
-            _holds[title] = _holds.get(title, 1) + 1
-        else:
-            _cards[title] = card
-            _holds[title] = 1
+def carry_card(ap: Any, card: Optional[Dict[str, Any]]) -> None:
+    """The status card (None: none) of the next message these Apprise
+    services send. Each has its own: found by the message's title, two
+    printers' messages of one title sent at once had one card between
+    them."""
+    try:
+        services = list(ap)
+    except TypeError:
+        return
+    for srv in services:
+        srv._pushraker_card = card
+        if card is not None and hasattr(srv, "send") \
+                and not getattr(srv, "_pushraker_carries", False):
+            srv.send = _carrying(srv, srv.send)
+            srv._pushraker_carries = True
 
 
-def drop_card(title: str, card: Dict[str, Any]) -> None:
-    with _cards_lock:
-        if _cards.get(title) is card:
-            _holds[title] = _holds.get(title, 1) - 1
-            if _holds[title] <= 0:
-                del _cards[title]
-                _holds.pop(title, None)
-
-
-def _held_card(title: str) -> Optional[Dict[str, Any]]:
-    """The card held for a title (Apprise may have shortened it)."""
-    with _cards_lock:
-        if title in _cards:
-            return _cards[title]
-        for full, card in _cards.items():
-            if title and (full.startswith(title) or title.startswith(full)):
-                return card
-    return None
+def _carrying(srv: Any, send: Any) -> Any:
+    """A service's send(), its card known to the thread that runs it."""
+    def run(*args: Any, **kwargs: Any) -> Any:
+        _sending.card = getattr(srv, "_pushraker_card", None)
+        try:
+            return send(*args, **kwargs)
+        finally:
+            _sending.card = None
+    return run
 
 
 def _progress_bar(progress: float) -> str:
@@ -203,41 +221,47 @@ def card_embed(embed: Dict[str, Any], card: Dict[str, Any],
     extruder_label (the toolhead in use, on printers with several); any
     may be missing."""
     state = str(card.get("state") or "")
-    label, color = CARD_STATES.get(state, ("", None))
+    sign, text, color = CARD_STATES.get(state, ("", "", None))
+    label = f"{sign} {i18n.t(text)}" if text else ""
     fields: List[Dict[str, Any]] = []
     if label:
-        fields.append({"name": "Status", "value": label, "inline": True})
-    for key, name in (("extruder", card.get("extruder_label") or "Extruder"),
-                      ("bed", "Bed"), ("chamber", "Chamber")):
+        fields.append({"name": i18n.t("srv.cmp.card.status"),
+                       "value": label, "inline": True})
+    for key, name in (("extruder", card.get("extruder_label")
+                       or i18n.t("srv.cmp.card.extruder")),
+                      ("bed", i18n.t("srv.cmp.card.bed")),
+                      ("chamber", i18n.t("srv.cmp.card.chamber"))):
         if card.get(key):
             fields.append({"name": name, "value": _heater(card[key]),
                            "inline": True})
     file = str(card.get("file") or "")
     if file and state in ("printing", "paused"):
         if card.get("progress") is not None:
-            fields.append({"name": "Progress",
+            fields.append({"name": i18n.t("srv.cmp.card.progress"),
                            "value": _progress_bar(float(card["progress"])),
                            "inline": False})
         if card.get("print_time"):
-            fields.append({"name": "Print time",
+            fields.append({"name": i18n.t("srv.cmp.card.time"),
                            "value": str(card["print_time"]), "inline": True})
         if card.get("eta"):
             # Discord shows <t:...> in each reader's own time zone
-            fields.append({"name": "ETA", "value": f"<t:{int(card['eta'])}:t>",
+            fields.append({"name": i18n.t("srv.cmp.card.eta"),
+                           "value": f"<t:{int(card['eta'])}:t>",
                            "inline": True})
         if card.get("layer") and card.get("layers"):
-            fields.append({"name": "Layer", "value": "%d / %d" % (
+            fields.append({"name": i18n.t("srv.cmp.card.layer"), "value": "%d / %d" % (
                 int(card["layer"]), int(card["layers"])), "inline": True})
     elif file and state in ("complete", "cancelled", "error"):
         if state == "complete":
             # A finished print's progress: full
-            fields.append({"name": "Progress", "value": _progress_bar(1.0),
+            fields.append({"name": i18n.t("srv.cmp.card.progress"), "value": _progress_bar(1.0),
                            "inline": False})
         if card.get("total_time"):
-            fields.append({"name": "Total time",
+            fields.append({"name": i18n.t("srv.cmp.card.total"),
                            "value": str(card["total_time"]), "inline": True})
     if file and state in CARD_STATES and state != "standby":
-        fields.append({"name": "File", "value": escape(file)[:FIELD_VALUE_MAX],
+        fields.append({"name": i18n.t("srv.cmp.card.file"),
+                       "value": escape(file)[:FIELD_VALUE_MAX],
                        "inline": False})
         embed["description"] = _drop_line(embed.get("description", ""),
                                           file)
@@ -256,10 +280,11 @@ def card_embed(embed: Dict[str, Any], card: Dict[str, Any],
 
 
 def _payload(body: str, title: str, notify_type: Any, qsd: Dict[str, str],
-             content: str = "") -> Dict[str, Any]:
+             content: str = "", card: Optional[Dict[str, Any]] = None
+             ) -> Dict[str, Any]:
     embed = {"title": title[:TITLE_MAX], "description": body[:TEXT_MAX],
              "color": COLOURS.get(str(notify_type), COLOURS["info"])}
-    card = _held_card(title)
+    card = card or getattr(_sending, "card", None)
     if card:
         try:
             carded = dict(embed)
@@ -301,7 +326,7 @@ def mention(value: str) -> str:
 
 # Older Apprise takes custom schema names of 2 to 9 characters only
 # (the Creality Hi has 1.2.0)
-@notify(on="discordwh", name="Discord channel")
+@compat.sender("discordwh", "Discord channel")
 def send_webhook(body: str, title: str, notify_type: Any, attach: Any,
                  meta: Dict[str, Any], *args: Any, **kwargs: Any) -> bool:
     hook_id = meta.get("host") or ""
@@ -309,10 +334,14 @@ def send_webhook(body: str, title: str, notify_type: Any, attach: Any,
     qsd = meta.get("qsd") or {}
     payload = _payload(body, title, notify_type, qsd,
                        mention(qsd.get("ping", "")))
-    if qsd.get("name"):
+    # (Discord refuses the whole message for a name with one of these in it:
+    # sent under the webhook's own name, the printer's is at the bottom)
+    if qsd.get("name") and not re.search("clyde|discord", qsd["name"], re.I):
         payload["username"] = qsd["name"][:80]
     try:
-        r = _post(f"{API}/webhooks/{hook_id}/{token}?wait=true", {},
+        thread = "".join(re.findall("[0-9]", qsd.get("thread", "")))
+        r = _post(f"{API}/webhooks/{hook_id}/{token}?wait=true"
+                  + (f"&thread_id={thread}" if thread else ""), {},
                   payload, attach)
     except requests.RequestException as e:
         log.warning("Discord: could not connect (%s)", _why(e))
@@ -323,9 +352,11 @@ def send_webhook(body: str, title: str, notify_type: Any, attach: Any,
     if code == UNKNOWN_WEBHOOK or r.status_code == 401:
         log.warning("Discord: the webhook no longer exists or the URL is "
                     "wrong; copy it again from the channel's Integrations "
-                    "settings")
+                    "settings (error=%d)", r.status_code)
     else:
-        log.warning("Discord: HTTP %d, %s", r.status_code, msg or "error")
+        log.warning("Discord: error=%d: %s", r.status_code,
+                    services.cause("thread")
+                    if code == NEEDS_THREAD else msg or "error")
     return False
 
 
@@ -336,17 +367,18 @@ def bot_info(token: str) -> Tuple[Optional[Dict[str, Any]], str]:
                          headers={"Authorization": f"Bot {token}",
                                   "User-Agent": USER_AGENT})
     except requests.RequestException as e:
-        return None, f"could not connect to Discord ({_why(e)})"
+        return None, i18n.t("srv.set.discord.lost", why=_why(e))
     if r.status_code == 401:
-        return None, "Discord doesn't accept this bot token"
+        return None, i18n.t("srv.set.discord.refused")
     if r.status_code != 200:
-        return None, "Discord: HTTP %d, %s" % (r.status_code, _error(r)[1])
+        return None, i18n.t("srv.set.discord.http", code=r.status_code,
+                            why=_error(r)[1])
     try:
         app = r.json()
     except ValueError:
-        return None, "Discord answered with something that isn't JSON"
+        return None, i18n.t("srv.set.discord.odd")
     if not isinstance(app, dict) or "id" not in app:
-        return None, "Discord's answer has no application in it"
+        return None, i18n.t("srv.set.discord.no_app")
     return app, ""
 
 
@@ -374,7 +406,7 @@ def invite_url(app_id: str) -> str:
             "&scope=bot&permissions=0")
 
 
-@notify(on="discorddm", name="Discord DM")
+@compat.sender("discorddm", "Discord DM")
 def send_dm(body: str, title: str, notify_type: Any, attach: Any,
             meta: Dict[str, Any], *args: Any, **kwargs: Any) -> bool:
     token = meta.get("user") or ""
@@ -391,9 +423,9 @@ def send_dm(body: str, title: str, notify_type: Any, attach: Any,
                 if r.status_code == 401:
                     log.warning("Discord: the bot token is wrong or was "
                                 "reset; copy a new one from the Developer "
-                                "Portal (Bot > Reset Token)")
+                                "Portal (Bot > Reset Token) (error=401)")
                 else:
-                    log.warning("Discord: could not open the DM: HTTP %d, %s",
+                    log.warning("Discord: could not open the DM: error=%d, %s",
                                 r.status_code, msg or "error")
                 return False
             channel = str(r.json()["id"])
@@ -414,7 +446,7 @@ def send_dm(body: str, title: str, notify_type: Any, attach: Any,
         log.warning("Discord: the bot can't message you. Discord only "
                     "allows it when you and the bot share a server, and "
                     "your Privacy settings allow DMs from members of that "
-                    "server.%s", how)
+                    "server.%s (error=%d)", how, r.status_code)
     else:
-        log.warning("Discord: HTTP %d, %s", r.status_code, msg or "error")
+        log.warning("Discord: error=%d, %s", r.status_code, msg or "error")
     return False

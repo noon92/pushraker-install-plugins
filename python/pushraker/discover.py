@@ -14,12 +14,15 @@ Blocking: run it in a thread.
 """
 
 from __future__ import annotations
+import http.client
 import os
 import re
 import socket
+import time
 import urllib.parse
-import urllib.request
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+
+from . import i18n, within
 
 CONNECT_TIMEOUT = 0.3
 GET_TIMEOUT = 2.0
@@ -86,15 +89,26 @@ def port_open(url: str, timeout: float = CONNECT_TIMEOUT) -> bool:
 
 def probe(url: str, timeout: float = GET_TIMEOUT,
           max_bytes: int = MAX_BYTES) -> bool:
-    """Whether the address returns one real JPEG or PNG, quickly."""
+    """Whether the address returns one real JPEG or PNG, quickly. (A video
+    stream never ends: given up at its first bytes, which aren't a
+    picture's.)"""
     if not port_open(url):
         return False
+    data, end = b"", time.monotonic() + 2 * timeout
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as r:
+        with within.urlopen(url, timeout, 2 * timeout) as r:
             if r.status != 200:
                 return False
-            data = r.read(max_bytes + 1)
-    except (OSError, ValueError):
+            while len(data) <= max_bytes:
+                part = r.read1(65536)
+                if not part:
+                    break
+                data += part
+                if len(data) >= 8 and not is_image(data) or \
+                        time.monotonic() > end:
+                    return False
+    except (OSError, ValueError, http.client.HTTPException):
+        # (HTTPException: something there that isn't a web server)
         return False
     return len(data) <= max_bytes and is_image(data)
 
@@ -175,6 +189,20 @@ def local_url(url: str, printer: str = "127.0.0.1") -> str:
                                     p.fragment))
 
 
+def same_host(a: str, b: str) -> Optional[bool]:
+    """Two names or addresses of one computer; None when DNS has no answer
+    for one of them. Blocking (it asks DNS)."""
+    def ips(host: str) -> Set[str]:
+        try:
+            return {str(x[4][0]) for x in socket.getaddrinfo(host, None)}
+        except OSError:
+            return set()
+    if a.lower() == b.lower():
+        return True
+    one, other = ips(a), ips(b)
+    return bool(one & other) if one and other else None
+
+
 # The printer's web pages, for the page's UI link "Fill in" when the
 # page is served by Moonraker itself (its port is the API's, wrong for the
 # Web UI button): the ports web UIs usually listen on (Fluidd and Mainsail
@@ -226,12 +254,13 @@ def page_title(port: int, timeout: float = GET_TIMEOUT,
     if not port_open(url):
         return None
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as r:
+        with within.urlopen(url, timeout, 3 * timeout) as r:
             if r.status != 200 or "html" not in \
                     (r.headers.get("Content-Type") or "").lower():
                 return None
             data = r.read(PAGE_BYTES)
-    except (OSError, ValueError):
+    except (OSError, ValueError, http.client.HTTPException):
+        # (HTTPException: something there that isn't a web server)
         return None
     m = RX_TITLE.search(data)
     return m.group(1).decode("utf-8", "replace").strip() if m else ""
@@ -243,7 +272,7 @@ def page_name(title: str) -> str:
         if key in low:
             return name
     title = " ".join(title.split())
-    return title[:40] if title else "Web page"
+    return title[:40] if title else i18n.t("srv.cmp.web_page")
 
 
 def web_pages(skip: Iterable[int] = (), ports: Sequence[int] = WEB_PORTS,

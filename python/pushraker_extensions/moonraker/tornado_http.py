@@ -20,7 +20,37 @@ import json as jsonlib
 import secrets
 from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 
-from tornado import httpclient, httputil, websocket
+from tornado import httpclient, httputil, simple_httpclient, websocket
+
+from .words import T
+
+
+# Pieces of an answer (up to 64 KB each) that may wait for their reader:
+# with more, the sender is held up. A download otherwise piled up in
+# memory as fast as the network gave it (a 200 MB file: 100 MB and more)
+AHEAD = 16
+# The most of an answer read whole into memory (JSON, a configuration
+# file), counted as it is unpacked: 1 MB on the wire can be 1 GB of zeros.
+# Downloads have their own limits
+WHOLE_MAX = 16 * 1024 * 1024
+
+
+def loads(text: str) -> Any:
+    """JSON, its texts fit to be written and sent: a file name that isn't
+    Unicode (one from an old zip) comes as half characters, which no
+    message, file or web request can carry."""
+    data = jsonlib.loads(text)
+    return _whole(data) if "\\ud" in text or "\\uD" in text else data
+
+
+def _whole(x: Any) -> Any:
+    if isinstance(x, str):
+        return x.encode("utf-8", "replace").decode("utf-8")
+    if isinstance(x, list):
+        return [_whole(v) for v in x]
+    if isinstance(x, dict):
+        return {_whole(k): _whole(v) for k, v in x.items()}
+    return x
 
 
 class WSMsgType(enum.Enum):
@@ -89,19 +119,24 @@ class _Content:
 class ClientResponse:
     def __init__(self, code: int, headers: Any,
                  queue: "asyncio.Queue[Optional[bytes]]",
-                 task: "asyncio.Future[Any]") -> None:
+                 task: "asyncio.Future[Any]", client: "_Client") -> None:
+        self._room = client.room
         self.status = code
         self.headers = headers
         self._q = queue
         self._task = task
+        self._client = client
         self._ended = False
         self.content = _Content(self)
 
     async def _chunks(self) -> AsyncIterator[bytes]:
         while not self._ended:
             chunk = await self._q.get()
+            if self._q.qsize() <= AHEAD // 2:
+                self._room.set()
             if chunk is None:
                 self._ended = True
+                self._client.check()
                 r = self._task.result()
                 if r.code == 599:
                     # Cut off partway
@@ -109,15 +144,22 @@ class ClientResponse:
                 return
             yield chunk
 
-    async def read(self) -> bytes:
-        return b"".join([c async for c in self._chunks()])
+    async def read(self, most: int = WHOLE_MAX) -> bytes:
+        got: List[bytes] = []
+        size = 0
+        async for c in self._chunks():
+            size += len(c)
+            if size > most:         # (leaving the `with` ends the rest)
+                raise AnswerTooBig(f"an answer of over {most >> 20} MB")
+            got.append(c)
+        return b"".join(got)
 
     async def text(self) -> str:
         return (await self.read()).decode("utf-8", "replace")
 
     async def json(self, content_type: Any = None) -> Any:
         text = (await self.read()).decode("utf-8", "replace").strip()
-        return jsonlib.loads(text) if text else None
+        return loads(text) if text else None
 
 
 class _Request:
@@ -144,13 +186,16 @@ class _Request:
         elif data is not None:
             self.body = data if isinstance(data, bytes) else str(data).encode()
         t = timeout.total if timeout else None
-        # No total given, with a limit between two pieces (a download):
-        # Tornado has no such limit, so 5 minutes for the whole of it (on
-        # a printer the file is its own: seconds). It was an hour, and a
-        # transfer that stopped answering was waited on that long
-        idle = getattr(timeout, "sock_read", None) if timeout else None
-        self.timeout = float(t) if t else (300. if idle else 3600.)
+        self.timeout = float(t) if t else 3600.
+        # The longest wait for the next piece (a download): Tornado has
+        # no such limit, so _watch() keeps it. A slow download that keeps
+        # moving may take as long as it needs
+        self.idle = float(timeout.sock_read or 0.) if timeout else 0.
         self._open = True
+        self._heard = False
+        self._client: Optional[_Client] = None
+        self._task: "Optional[asyncio.Future[Any]]" = None
+        self._watcher: "Optional[asyncio.Future[Any]]" = None
 
     async def __aenter__(self) -> ClientResponse:
         body = self.body
@@ -159,10 +204,14 @@ class _Request:
         loop = asyncio.get_event_loop()
         q: "asyncio.Queue[Optional[bytes]]" = asyncio.Queue()
         got_headers = loop.create_future()
+        # Set: the reader keeps up, more may come
+        room = asyncio.Event()
+        room.set()
         state: Dict[str, Any] = {"code": 0,
                                  "headers": httputil.HTTPHeaders()}
 
         def on_header(line: str) -> None:
+            self._heard = True
             if line.startswith("HTTP/"):
                 state["code"] = httputil.parse_response_start_line(
                     line.strip()).code
@@ -179,35 +228,133 @@ class _Request:
             # was Moonraker sending itself a whole G-code file)
             if not self._open:
                 raise _Left()
+            self._heard = True
             q.put_nowait(chunk)
+            if q.qsize() >= AHEAD:
+                room.clear()
 
+        # A redirect isn't followed with a key or a login: they would go
+        # along, to whatever address the answer names. Nor is what changes
+        # something
+        secret = {"x-api-key", "authorization"} & {
+            k.lower() for k in self.headers}
         req = httpclient.HTTPRequest(
             self.url, method=self.method, headers=self.headers, body=body,
+            follow_redirects=self.method == "GET" and not secret,
             request_timeout=self.timeout, connect_timeout=20.,
             allow_nonstandard_methods=True,
             header_callback=on_header, streaming_callback=on_chunk)
-        task = asyncio.ensure_future(httpclient.AsyncHTTPClient(
-            max_body_size=1024 * 1024 * 1024).fetch(req, raise_error=False))
+        # A client of its own: the shared one is Moonraker's too, with 10
+        # places, and gives no way to end one transfer
+        client = self._client = _Client(force_instance=True,
+                                        max_body_size=1024 * 1024 * 1024)
+        client.room = room
+        task = self._task = asyncio.ensure_future(
+            client.fetch(req, raise_error=False))
         task.add_done_callback(lambda _t: q.put_nowait(None))
+        task.add_done_callback(lambda _t: self._finished())
         # A transfer stopped on leaving ends in an error nobody asks for
         task.add_done_callback(lambda t: t.cancelled() or t.exception())
-        await asyncio.wait([got_headers, task],
-                           return_when=asyncio.FIRST_COMPLETED)
+        if self.idle:
+            self._watcher = asyncio.ensure_future(self._watch())
+        try:
+            await asyncio.wait([got_headers, task],
+                               return_when=asyncio.FIRST_COMPLETED)
+        except BaseException:       # (whoever asked was cancelled)
+            await self.__aexit__()
+            raise
         if not got_headers.done():
+            client.check()
             r = task.result()
             if r.code == 599:
                 # No answer at all (refused, timed out): raised, as aiohttp
                 # does
                 raise ClientConnectionError(str(r.error or "no answer"))
-            return ClientResponse(r.code, r.headers, q, task)
-        return ClientResponse(state["code"], state["headers"], q, task)
+            return ClientResponse(r.code, r.headers, q, task, client)
+        return ClientResponse(state["code"], state["headers"], q, task,
+                              client)
 
     async def __aexit__(self, *_a: Any) -> None:
+        # Left before its end (too big, an error): the connection is closed
+        # now, not when the next piece comes (a stalled one's never does)
         self._open = False
+        if self._client is not None:
+            # (one held up for its reader goes on, to its end or into
+            # the closed connection)
+            self._client.room.set()
+        if self._task is not None and not self._task.done() \
+                and self._client is not None:
+            self._client.abort()
         return None
+
+    def _finished(self) -> None:
+        if self._watcher is not None:
+            self._watcher.cancel()
+        if self._client is not None:
+            self._client.close()
+
+    async def _watch(self) -> None:
+        """Ends the transfer once nothing has come for `idle` seconds.
+        Counted in quarters, each a turn of the event loop: a loop that
+        was busy that long itself isn't a stall."""
+        quiet = 0
+        while quiet < 4 or not self._client.abort("timed out"):
+            await asyncio.sleep(self.idle / 4)
+            # (held up for its reader: that isn't a sender gone quiet)
+            held = self._client is not None and \
+                not self._client.room.is_set()
+            quiet = 0 if self._heard or held else quiet + 1
+            self._heard = False
+
+
+class _Client(simple_httpclient.SimpleAsyncHTTPClient):
+    """Tornado's client for one request, whose connection can be closed."""
+
+    _conn: Any = None
+    ended_by = ""       # why abort() ended it
+    room: Any = None    # (an asyncio.Event; _Request sets it)
+
+    def _connection_class(self) -> Any:
+        cls = super()._connection_class()
+        client = self
+
+        class Paced(cls):       # type: ignore[valid-type, misc]
+            # Tornado waits for what this returns before it reads on, so
+            # the sender is held up while the reader is behind
+            def data_received(self, chunk: bytes) -> Any:
+                super().data_received(chunk)
+                room = client.room
+                return None if room is None or room.is_set() \
+                    else room.wait()
+
+        def connect(*a: Any, **kw: Any) -> Any:
+            self._conn = Paced(*a, **kw)
+            return self._conn
+        return connect
+
+    def check(self) -> None:
+        """Raises why abort() ended the request, if it did."""
+        if self.ended_by:
+            raise ClientConnectionError(self.ended_by)
+
+    def abort(self, reason: str = "") -> bool:
+        """Closes the connection: the request ends in an error (`reason`)
+        at once. False: not connected yet (connect_timeout ends that)."""
+        stream = getattr(self._conn, "stream", None)
+        if stream is None:
+            return False
+        self.ended_by = reason
+        stream.close()
+        if self.room is not None:
+            self.room.set()
+        return True
 
 
 class ClientConnectionError(Exception):
+    pass
+
+
+class AnswerTooBig(ClientConnectionError):
     pass
 
 
@@ -217,9 +364,13 @@ class _Left(Exception):
 
 def _not_left(record: Any) -> bool:
     """Tornado logs what a streaming callback raises as "Uncaught
-    exception": not this one, which is how a transfer is stopped."""
+    exception": not this one, which is how a transfer is stopped. (Then
+    it raises one of its own in its place, which is logged as well when
+    nobody waits for the request any more.)"""
     exc = record.exc_info[1] if record.exc_info else None
-    return not isinstance(exc, _Left)
+    return not (isinstance(exc, _Left) or
+                type(exc).__name__ == "_QuietException" and
+                isinstance(exc.__context__, _Left))
 
 
 logging.getLogger("tornado.application").addFilter(_not_left)
@@ -234,18 +385,21 @@ def why(e: BaseException) -> str:
     low = text.lower()
     if isinstance(e, (asyncio.TimeoutError, TimeoutError)) or \
             "timeout" in low or "timed out" in low:
-        return "No answer: timed out"
+        return T("moonraker.why.timeout", "No answer: timed out")
     if isinstance(e, socket.gaierror) or "name or service not known" in low \
             or "nodename nor servname" in low:
-        return "Unknown name: use the IP address"
+        return T("moonraker.why.name",
+                 "Unknown name: use the IP address")
     if isinstance(e, ConnectionRefusedError) or "refused" in low:
-        return "Connection refused"
+        return T("moonraker.why.refused",
+                 "No printer answered at this address.")
     code = getattr(e, "code", None)
     if code in (401, 403):
-        return "Moonraker wants a login (API key, or user name and password)"
+        return T("moonraker.why.login", "Moonraker wants a login (API key, "
+                 "or user name and password)")
     if isinstance(e, (ConnectionError, OSError)) or \
             type(e).__name__ == "StreamClosedError":
-        return "Connection lost"
+        return T("moonraker.why.lost", "Connection lost")
     return f"{type(e).__name__}: {text}" if text else type(e).__name__
 
 
@@ -255,7 +409,7 @@ class _Msg:
         self.data = data
 
     def json(self) -> Any:
-        return jsonlib.loads(self.data)
+        return loads(self.data)
 
 
 class ClientWebSocketResponse:
@@ -296,7 +450,33 @@ class ClientWebSocketResponse:
     async def close(self) -> None:
         if not self.closed:
             self.closed = True
-            self._conn.close()
+            let_go(self._conn)
+
+
+def let_go(conn: Any) -> None:
+    """Closes a websocket nobody reads any more (its end not read yet).
+    Tornado goes on reading until the other side has closed too, one
+    message ahead: with two more on their way it would wait for a reader
+    for ever, so they are read here."""
+    conn.close()
+
+    async def rest() -> None:
+        while await conn.read_message() is not None:
+            pass
+    # (its end goes to one reader only: not to this one, if another reads)
+    asyncio.ensure_future(asyncio.wait({asyncio.ensure_future(rest())},
+                                       timeout=10)).add_done_callback(_over)
+
+
+def _over(waited: "asyncio.Future[Any]") -> None:
+    if not waited.cancelled():
+        for task in waited.result()[1]:
+            task.cancel()
+
+
+def _close_unwanted(coming: "asyncio.Future[Any]") -> None:
+    if not coming.cancelled() and coming.exception() is None:
+        let_go(coming.result())
 
 
 class ClientSession:
@@ -315,10 +495,17 @@ class ClientSession:
     async def ws_connect(self, url: str, heartbeat: Optional[float] = None,
                          max_msg_size: int = 4 * 1024 * 1024,
                          **_kw: Any) -> ClientWebSocketResponse:
-        conn = await websocket.websocket_connect(
+        coming = asyncio.ensure_future(websocket.websocket_connect(
             httpclient.HTTPRequest(url, connect_timeout=20.),
             ping_interval=heartbeat, ping_timeout=ping_timeout(heartbeat),
-            max_message_size=max_msg_size)
+            max_message_size=max_msg_size))
+        try:
+            conn = await asyncio.shield(coming)
+        except asyncio.CancelledError:
+            # Given up on: Tornado goes on connecting, and that connection
+            # would stay open with nobody to close it
+            coming.add_done_callback(_close_unwanted)
+            raise
         return ClientWebSocketResponse(conn)
 
     async def close(self) -> None:

@@ -23,10 +23,36 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, \
 import jinja2
 from jinja2 import nodes
 
+from . import engine
+
 # pushraker's own roots (printer.* is Klipper's: any object it has)
-OWN_ROOTS = ("job", "extruders", "event", "machine", "mmu", "pushraker")
+OWN_ROOTS = ("job", "extruders", "event", "machine", "mmu", "obico",
+             "pushraker")
 ROOTS = ("printer",) + OWN_ROOTS
-_ENV = jinja2.Environment(extensions=["jinja2.ext.loopcontrols"])
+class _Env(jinja2.Environment):
+    """Jinja's, reading "for 3 minutes" too (engine.py)."""
+
+    def _parse(self, source: str, name: Optional[str],
+               filename: Optional[str]) -> nodes.Template:
+        return engine._Parser(self, source, name, filename).parse()
+
+
+_ENV = _Env(extensions=["jinja2.ext.loopcontrols"])
+
+
+# Values the editor's list doesn't show, so values_map lacks them, that
+# templates have all the same: the ones only Pushraker's own default texts
+# use (tests/test_values.py goes through them), and the ones in minutes kept
+# for older templates (component.OLD_MINUTES)
+ALSO = frozenset({
+    "event.after_fault", "event.bed_cold", "event.calibration.extruder",
+    "event.calibration.waiting_for", "event.chamber.stalled_minutes",
+    "event.down_minutes", "event.ended_ago", "event.ended_minutes",
+    "event.lane", "event.lane.label", "event.minutes",
+    "event.minutes_left", "event.part",
+    "event.parts", "event.pause.skipped", "event.resume", "event.started_ago",
+    "event.unseen",
+    "event.z"})
 
 
 def _chain(node: Any) -> Optional[List[str]]:
@@ -73,7 +99,7 @@ def referenced(texts: Iterable[str]) -> List[str]:
             continue
         try:
             tree = _ENV.parse(text)
-        except jinja2.TemplateSyntaxError:
+        except (jinja2.TemplateSyntaxError, RecursionError):
             continue
         local = _stored(tree)
         # The outermost node of each chain: one that isn't the inside of
@@ -145,6 +171,8 @@ def check(paths: Sequence[str], printer: str, objects: Sequence[str],
             # notification, so not in values_map
             continue
         ks = _covered(n, vmap)
+        if not ks and _covered(n, ALSO):
+            continue
         if not ks:
             unknown.append(path)
         elif not any(printer in vmap[k] for k in ks):

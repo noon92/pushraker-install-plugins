@@ -21,6 +21,8 @@ import math
 import os
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from . import i18n
+
 import importlib.util
 
 # Pillow loaded at the first picture, not when Pushraker starts (about 4 MB
@@ -248,11 +250,16 @@ def _fit(d: ImageDraw.ImageDraw, text: str, f: Any, width: float) -> str:
 
 def _put(bg: Image.Image, cx: float, y: int, sp: Image.Image) -> Image.Image:
     x = int(cx - sp.width / 2)
-    sh = Image.new("RGBA", bg.size, (0, 0, 0, 0))
-    sd = ImageDraw.Draw(sh)
-    sd.ellipse([x + 8, y + SPOOL - 14, x + sp.width + 8, y + SPOOL + 16],
-               fill=(0, 0, 0, 80))
-    bg = Image.alpha_composite(bg, sh.filter(ImageFilter.GaussianBlur(9)))
+    # (its shadow in a box of its own: one as large as the whole picture for
+    # each of 16 spools took 80 MB)
+    m = 30
+    sh = Image.new("RGBA", (sp.width + 2 * m, 30 + 2 * m), (0, 0, 0, 0))
+    ImageDraw.Draw(sh).ellipse([m, m, m + sp.width, m + 30],
+                               fill=(0, 0, 0, 80))
+    left, top = x + 8 - m, y + SPOOL - 14 - m
+    off = max(0, -left), max(0, -top)
+    bg.alpha_composite(sh.filter(ImageFilter.GaussianBlur(9)),
+                       (left + off[0], top + off[1]), off)
     bg.alpha_composite(sp, (x, y))
     return bg
 
@@ -275,10 +282,14 @@ def _columns(row: Dict[str, Any]) -> int:
     return 3 if row.get("note") else 1
 
 
+SQUARE_MAX = 1400
+
+
 def _shape(cols: int, w: int, h: int) -> Tuple[int, int]:
     """The image's size for its content: one spool square, two spools
-    4:3, three in a row as wide as they are; never taller than wide."""
-    w = max(w, h)
+    4:3, three in a row as wide as they are; never taller than wide, but
+    for a very tall one (SQUARE_MAX: its memory)."""
+    w = max(w, min(h, SQUARE_MAX))
     if cols == 1:
         return w, w
     if cols == 2:
@@ -334,10 +345,11 @@ def _arrow_elbow(d: ImageDraw.ImageDraw, x0: float, y0: float, x1: float,
 
 def render(rows: List[Dict[str, Any]], path: str) -> str:
     """Draw the rows and save a JPEG at `path`. Each row:
-      toolhead, word, status, needs (str or ""), remaining (None: not
+      toolhead ("": a printer's only one), word, status, needs (str or ""), remaining (None: not
       known, drawn full with no amount line), full, colour,
       name, and optionally refills = [{toolhead, remaining, full, colour,
-      name, status, match ("Exact match" / "Inexact match")}, ...] (in the order the printer uses them) or
+      name, status, match (its words), inexact (a warning sign beside
+      them)}, ...] (in the order the printer uses them) or
       note = [lines].
     Every spool is drawn as the same stack: toolhead above, amount left,
     what it needs (the toolhead's own spool only) and the filament's name
@@ -358,7 +370,7 @@ def render(rows: List[Dict[str, Any]], path: str) -> str:
         y = y0 + SPOOL + 66
         if sp.get("remaining") is not None:
             # No Spoolman: no amount, the spool is drawn full
-            _text(d, (cx, y), "Amount left unknown" if sp.get("unknown")
+            _text(d, (cx, y), i18n.t("srv.pic.unknown") if sp.get("unknown")
                   else grams_text(sp["remaining"], sp.get("full")),
                   True, 20, col, center=True)
             y += 27
@@ -371,7 +383,7 @@ def render(rows: List[Dict[str, Any]], path: str) -> str:
             # A refill spool: the same colour as the toolhead's, or not
             # (with a warning sign: drawn, the printer has no emoji font)
             m = sp["match"]
-            if m.startswith("Inexact"):
+            if sp.get("inexact"):
                 w = d.textlength(m, font=font(False, 16))
                 size = 16
                 gap = 6
@@ -410,16 +422,16 @@ def render(rows: List[Dict[str, Any]], path: str) -> str:
                 x0 = COLUMNS[prev[1]] + COLUMN / 2 - 100
                 x1 = COLUMNS[c] - COLUMN / 2 + 100
                 _arrow_right(d, x0, x1, ay)
-                _text(d, ((x0 + x1) / 2, ay - 52), "refill", False, 18,
-                      GREY, center=True)
+                _text(d, ((x0 + x1) / 2, ay - 52), i18n.t("srv.pic.refill"),
+                      False, 18, GREY, center=True)
             else:
                 # From under the last spool of the line above, down to the
                 # first of this one
                 ey0, ey1 = line_y(prev[0]) + ROW - 18, line_y(ln) - 2
                 _arrow_elbow(d, COLUMNS[prev[1]], ey0, COLUMNS[c], ey1)
                 _text(d, ((COLUMNS[prev[1]] + COLUMNS[c]) / 2,
-                          ey0 + (ey1 - ey0) * 0.45 - 25), "refill", False,
-                      18, GREY, center=True)
+                          ey0 + (ey1 - ey0) * 0.45 - 25),
+                      i18n.t("srv.pic.refill"), False, 18, GREY, center=True)
             stack(d, COLUMNS[c], line_y(ln), sp,
                   STATUS_COLOURS.get(sp.get("status"), INK))
             prev = (ln, c)
@@ -431,12 +443,16 @@ def render(rows: List[Dict[str, Any]], path: str) -> str:
                       center=True)
         elif len(refills) >= 2:
             _text(d, (WIDTH / 2, y0 + heights[i] - NOTE_H + 2),
-                  "Backup spool order may differ from what's shown",
+                  i18n.t("srv.pic.order"),
                   False, 16, GREY, center=True)
         y0 += heights[i]
+    # (no toolhead's name over the first row: no room kept for it)
+    top = 0 if any(sp["toolhead"] for r in rows[:1]
+                   for sp in [r] + (r.get("refills") or [])) else 30
+    height -= top
     w, h = _shape(cols, used, height)
     out = _background(h, w)
-    out.alpha_composite(bg.crop((0, 0, used, height)),
+    out.alpha_composite(bg.crop((0, top, used, top + height)),
                         ((w - used) // 2, (h - height) // 2))
     out.convert("RGB").save(path, quality=88)
     return path
@@ -444,8 +460,9 @@ def render(rows: List[Dict[str, Any]], path: str) -> str:
 
 def grams_text(remaining: float, full: Optional[float]) -> str:
     if full and full > 0:
-        return f"{remaining:.0f} of {full:.0f} g left"
-    return f"{remaining:.0f} g left"
+        return i18n.t("srv.pic.left_of", grams=f"{remaining:.0f}",
+                      full=f"{full:.0f}")
+    return i18n.t("srv.pic.left", grams=f"{remaining:.0f}")
 
 
 def problem(title: str, reason: str, path: str) -> str:

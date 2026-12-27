@@ -38,8 +38,14 @@ import socket
 import subprocess
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
+from .extensions import DOCS_MAIN
+
 MARKER = ("# pushraker: its settings page. Written by `python -m pushraker "
           "install`, removed by uninstall: do not edit")
+# (after MARKER, which stays the first line as it is)
+BY_HAND = ("# To remove it by hand: delete this file and restart nginx. To "
+           "remove Pushraker:\n"
+           f"# {DOCS_MAIN}docs/guide.md#removing-by-hand\n")
 PATH = "/notifications/"
 SERVER_FILE = "pushraker-page.conf"
 SNIPPET_FILE = "pushraker-page.conf"
@@ -81,7 +87,7 @@ def page_location(moonraker: str = MOONRAKER) -> str:
 
 def snippet_text(moonraker: str = MOONRAKER) -> str:
     """For an include folder inside an existing server (--page-include-dir)."""
-    return MARKER + "\n" + page_location(moonraker)
+    return MARKER + "\n" + BY_HAND + page_location(moonraker)
 
 
 def server_text(port: int, moonraker: str = MOONRAKER) -> str:
@@ -104,7 +110,7 @@ def server_text(port: int, moonraker: str = MOONRAKER) -> str:
              "    proxy_read_timeout 86400;"]
     body += [f"    {h}" for h in _headers()]
     body.append("}")
-    return (MARKER + "\nserver {\n"
+    return (MARKER + "\n" + BY_HAND + "server {\n"
             + "".join(f"    {ln}\n" for ln in body) + "}\n")
 
 
@@ -155,6 +161,26 @@ def _swap(path: str, text: Optional[str], test: str, reload: str,
         before = None
     if before == text:
         return False
+
+    def back() -> None:
+        if before is None:
+            if os.path.exists(path):
+                os.remove(path)
+        else:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(before)
+
+    def tried(cmd: str) -> "Optional[subprocess.CompletedProcess[str]]":
+        try:
+            return run(cmd)
+        except (OSError, ValueError) as e:
+            if text is None:
+                # (no nginx here any more: the file is gone from it)
+                return None
+            # (never a file nginx hasn't tested, nor one with no record)
+            back()
+            raise PageError(f"`{cmd}` can't be run ({e}): {path} put back "
+                            "as it was")
     if text is None:
         os.remove(path)
     else:
@@ -165,19 +191,14 @@ def _swap(path: str, text: Optional[str], test: str, reload: str,
         os.chmod(tmp, 0o644)
         os.replace(tmp, path)
     if test:
-        r = run(test)
-        if r.returncode != 0:
-            if before is None:
-                if os.path.exists(path):
-                    os.remove(path)
-            else:
-                with open(path, "w", encoding="utf-8") as f:
-                    f.write(before)
+        r = tried(test)
+        if r is not None and r.returncode != 0:
+            back()
             raise PageError(f"nginx refused {path} (`{test}`), put back as "
                             f"it was:\n{(r.stdout or '').strip()}")
     if reload:
-        r = run(reload)
-        if r.returncode != 0:
+        r = tried(reload)
+        if r is not None and r.returncode != 0:
             raise PageError(f"nginx didn't reload (`{reload}`): "
                             f"{(r.stdout or '').strip()}")
     return True

@@ -14,9 +14,11 @@ tested on its own (tests/test_pushraker.py, test_dryer).
 
 The adapters come from plugins (find): the Flashforge VDS through ff-vds
 (plugins/ff_vds), the Qidi Box's dryer through Happy Hare
-(plugins/happy_hare).
+(plugins/happy_hare). A printer whose own MMU dries (a Bambu Lab AMS 2
+Pro or AMS HT) has its adapters in its harness (Printer.own_dryers).
 """
 
+import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 # The notifications (settings rows); the page shows them only on a printer
@@ -33,6 +35,13 @@ LOST_WAIT = 30.
 # Humidity over the limit: sent once, again only after it fell this many
 # points below the limit
 HUMID_HYSTERESIS = 5
+# An AMS sends a single wrong reading now and then (ha-bambulab #2134): an
+# MMU's humidity is sent when it is still high after this long
+HUMID_HOLD = 60.
+# A level (no percentage) has no points to fall below the limit: it can be
+# sent again after it stayed well below this long, so that one going back
+# and forth between two levels isn't sent each time
+LEVEL_DRY = 3600.
 
 
 def _num(v: Any) -> Optional[float]:
@@ -42,10 +51,13 @@ def _num(v: Any) -> Optional[float]:
         return None
 
 
-def find(objects: Sequence[str]) -> List[Any]:
+def find(objects: Sequence[str],
+         status: Optional[Dict[str, Any]] = None) -> List[Any]:
     """The dryers this printer has: each plugin that knows a dryer
     (dryer_adapters(objects) -> adapters; plugins/ff_vds, the Qidi Box's in
-    plugins/happy_hare) gives one adapter per dryer.
+    plugins/happy_hare) gives one adapter per dryer. status: what the
+    printer said of its own set-up (mmu_machine), once it's known, for a
+    plugin whose dryer_adapters takes it (DRYERS_BY_STATUS).
 
     An adapter: name (said in notifications), object (its main Klipper
     object), objects ({object: fields} to subscribe to; default {object:
@@ -53,17 +65,35 @@ def find(objects: Sequence[str]) -> List[Any]:
     the main object's status), chambers(st) -> {chamber name ("" for a
     dryer with one): {drying, paused, minutes, temperature, humidity,
     faults: [(fault, code)], finished (True: the dryer says it ended by
-    itself)}}, connected(st) (True / False / None), error(st)."""
+    itself)}}, connected(st) (True / False / None), error(st); and rows,
+    the notifications it can give, when not all of DRYER_ROWS."""
     from . import extensions
     out: List[Any] = []
     for ext_id in extensions.REGISTRY.plugin_ids():
         mod = extensions.active(ext_id, objects)
         if mod is not None and hasattr(mod, "dryer_adapters"):
             try:
-                out += list(mod.dryer_adapters(objects))
+                out += list(
+                    mod.dryer_adapters(objects, status) if status and
+                    getattr(mod, "DRYERS_BY_STATUS", False)
+                    else mod.dryer_adapters(objects))
             except Exception:
                 continue
     return out
+
+
+def own(printer: Any) -> List[Any]:
+    """The printer's own dryers (Printer.own_dryers), as find()'s."""
+    try:
+        return list(printer.own_dryers())
+    except Exception:
+        return []
+
+
+def rows(adapters: Sequence[Any]) -> List[str]:
+    """The Dryer notifications these can give."""
+    return [r for r in DRYER_ROWS
+            if any(r in getattr(a, "rows", DRYER_ROWS) for a in adapters)]
 
 
 def subscriptions(adapter: Any) -> Dict[str, Any]:
@@ -76,6 +106,61 @@ def reading(adapter: Any, status: Dict[str, Any]) -> Dict[str, Any]:
     if hasattr(adapter, "view"):
         return adapter.view(status)
     return status.get(adapter.object) or {}
+
+
+def over(humidity: float, limit: float) -> Optional[bool]:
+    """At or over the limit; False: well below it; None: between."""
+    return True if humidity >= limit else \
+        False if humidity <= limit - HUMID_HYSTERESIS else None
+
+
+def _rose(sent: Dict[str, bool], name: str, damp: Optional[bool],
+          drying: bool) -> bool:
+    """Whether to send it now: once, and again only after it was well
+    below."""
+    if damp and not sent.get(name) and not drying:
+        sent[name] = True
+        return True
+    if damp is False:
+        sent[name] = False
+    return False
+
+
+class HumidityWatch:
+    """The humidity in an MMU's units (Printer.mmu_humidity) between status
+    updates, as DryerWatch has it for a dryer."""
+
+    def __init__(self) -> None:
+        self.sent: Dict[str, bool] = {}
+        self.dry_since: Dict[str, float] = {}   # by its level
+
+    @staticmethod
+    def damp(unit: Dict[str, Any], limit: float) -> Optional[bool]:
+        hum = unit.get("humidity")
+        return unit.get("damp") if hum is None else over(hum, limit)
+
+    def update(self, units: Sequence[Dict[str, Any]], limit: float
+               ) -> List[Dict[str, Any]]:
+        """The units that are damp now and weren't."""
+        out = []
+        for u in units:
+            damp = self.damp(u, limit)
+            if u["id"] not in self.sent:
+                # (its first reading: what is there already isn't news)
+                self.sent[u["id"]] = bool(damp)
+                continue
+            if u.get("humidity") is None:
+                if damp is False:
+                    self.dry_since.setdefault(u["id"], time.monotonic())
+                    damp = None
+                elif damp:
+                    since = self.dry_since.pop(u["id"], None)
+                    if since is not None and \
+                            time.monotonic() - since >= LEVEL_DRY:
+                        self.sent[u["id"]] = False
+            if _rose(self.sent, u["id"], damp, u["drying"]):
+                out.append(u)
+        return out
 
 
 class DryerWatch:
@@ -131,13 +216,10 @@ class DryerWatch:
             seen.intersection_update(current)
             seen |= current
             hum = now["humidity"]
-            if humid_limit is not None and hum is not None:
-                if hum >= humid_limit and not self.humid_sent.get(name) \
-                        and not now["drying"]:
-                    self.humid_sent[name] = True
-                    events.append(("humid", name, now))
-                elif hum <= humid_limit - HUMID_HYSTERESIS:
-                    self.humid_sent[name] = False
+            if humid_limit is not None and hum is not None and _rose(
+                    self.humid_sent, name, over(hum, humid_limit),
+                    now["drying"]):
+                events.append(("humid", name, now))
         return events
 
     def still_offline(self, gen: int) -> bool:

@@ -26,7 +26,8 @@ import os
 from typing import Any, Dict, Optional
 
 import requests
-from apprise.decorators import notify
+
+from . import compat
 
 SCHEMA = "pntfy"
 TIMEOUT = (10., 60.)      # connect, read: same as the component
@@ -78,7 +79,10 @@ def request(meta: Dict[str, Any], body: str, title: str,
     if qsd.get("token"):
         headers["Authorization"] = f"Bearer {qsd['token']}"
     elif qsd.get("user"):
-        pair = f"{qsd['user']}:{qsd.get('pass', '')}".encode("utf-8")
+        word = qsd.get("pass", "")
+        if qsd.get("quoted") == "pass":
+            word = word[1:-1]
+        pair = f"{qsd['user']}:{word}".encode("utf-8")
         headers["Authorization"] = "Basic " + \
             base64.b64encode(pair).decode("ascii")
     path = _attachment(attach)
@@ -101,7 +105,7 @@ def _why(e: Exception) -> str:
     return type(e).__name__
 
 
-@notify(on=SCHEMA, name="ntfy (with access token)")
+@compat.sender(SCHEMA, "ntfy (with access token)")
 def send(body: str, title: str, notify_type: Any, attach: Any,
          meta: Dict[str, Any], *args: Any, **kwargs: Any) -> bool:
     req = request(meta, body, title, attach)

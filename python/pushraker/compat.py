@@ -14,10 +14,13 @@ server:status_update, and the Klippy connection isn't a component.
 """
 
 from __future__ import annotations
+import asyncio
 import importlib.util
 import inspect
+import sys
 import logging
 import os
+import re
 from enum import Enum
 from typing import Any, Callable, Dict, Optional
 
@@ -122,8 +125,9 @@ def takes_status_callback(kapis: Any) -> bool:
          if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]) >= 3
 
 
-def klippy_shutdown(server: Any) -> bool:
-    """Whether Klipper is in its shutdown state."""
+def klippy_state(server: Any) -> str:
+    """Klipper's state as Moonraker has it ("ready", "shutdown"...); ""
+    where it can't be told."""
     conn = None
     try:
         conn = server.lookup_component("klippy_connection")
@@ -134,10 +138,24 @@ def klippy_shutdown(server: Any) -> bool:
         try:
             state = server.get_klippy_state()
         except Exception:
-            return False
-    if isinstance(state, Enum):
-        return state.name == "SHUTDOWN"
-    return str(state).lower() == "shutdown"
+            return ""
+    return (state.name if isinstance(state, Enum) else str(state)).lower()
+
+
+def klippy_shutdown(server: Any) -> bool:
+    """Whether Klipper is in its shutdown state."""
+    return klippy_state(server) == "shutdown"
+
+
+def klippy_starting(server: Any) -> bool:
+    """Whether Klipper is starting: its values aren't the printer's yet."""
+    return klippy_state(server) == "startup"
+
+
+def klippy_ready(server: Any) -> bool:
+    """Whether Klipper is ready for commands (where Moonraker can't say:
+    yes, a command then fails)."""
+    return klippy_state(server) in ("ready", "")
 
 
 def config_dir(app_args: Dict[str, Any], data_path: str) -> str:
@@ -160,21 +178,43 @@ def config_dir(app_args: Dict[str, Any], data_path: str) -> str:
     return os.path.join(data_path, "config")
 
 
-def register_page(server: Any, path: str, callback: Callable[..., Any]
-                  ) -> None:
+def sender(schema: str, name: str) -> Callable[..., Any]:
+    """Apprise's @notify for a sender of Pushraker's own. Apprise takes a
+    schema once and keeps it for as long as the process runs, while a new
+    version of Pushraker can be loaded within it (start.py): what is
+    registered only hands over to the function that came last."""
+    def keep(fn: Callable[..., Any]) -> Callable[..., Any]:
+        import apprise
+        ours: Dict[str, Any] = apprise.__dict__.setdefault(
+            "_pushraker_senders", {})
+        new = schema not in ours
+        ours[schema] = fn
+        if new:
+            from apprise.decorators import notify
+
+            @notify(on=schema, name=name)
+            def hand_over(*args: Any, **kwargs: Any) -> Any:
+                return ours[schema](*args, **kwargs)
+        return fn
+    return keep
+
+
+def register_page(server: Any, path: str, callback: Callable[..., Any],
+                  kind: str = "text/html; charset=UTF-8") -> None:
     """A GET endpoint that answers with a whole HTML page, not JSON: the
     settings page, served by Moonraker itself for printers where nginx
     can't be changed. Every Moonraker with a mutable router takes
     wrap_result=False and finishes with the string as text/html (tornado's
     default); current ones also take content_type, and auth_required=False
-    (the page is static: its API calls still need authorization)."""
+    (the page is static: its API calls still need authorization).
+    kind: another content type, where Moonraker takes one."""
     kw: Dict[str, Any] = {"transports": ["http"], "wrap_result": False}
     try:
         params = inspect.signature(server.register_endpoint).parameters
     except (TypeError, ValueError):
         params = {}  # type: ignore[assignment]
     if "content_type" in params:
-        kw["content_type"] = "text/html; charset=UTF-8"
+        kw["content_type"] = kind
     if "auth_required" in params:
         kw["auth_required"] = False
     server.register_endpoint(path, ["GET"], callback, **kw)
@@ -196,6 +236,30 @@ def register_open(server: Any, path: str, callback: Callable[..., Any]
     server.register_endpoint(path, ["POST"], callback, **kw)
 
 
+def trusts_name(server: Any, name: str) -> bool:
+    """Whether moonraker.conf names this host: its cors_domains (websites
+    that may use this Moonraker) or allowed_hosts (names it may be opened
+    by). Moonraker keeps both as patterns. One that fits any website says
+    nothing of this one."""
+    try:
+        auth = server.lookup_component("authorization", None)
+        # (without the port: it says nothing of whose the name is)
+        rules = [re.sub(r":(?:\d+|\.\*)$", "", str(p))
+                 for k in ("cors_domains", "allowed_hosts")
+                 for p in getattr(auth, k, None) or []]
+    except Exception:
+        return False
+
+    def fits(rule: str, host: str) -> bool:
+        try:
+            return any(re.fullmatch(rule, s + host)
+                       for s in ("", "http://", "https://"))
+        except re.error:
+            return False
+    return any(fits(p, name) and not fits(p, "any.website.example")
+               for p in rules)
+
+
 async def update_status(server: Any, refresh: bool) -> Optional[Dict[str, Any]]:
     """Moonraker's update manager's version_info (what
     /machine/update/status answers), over its API through the Moonraker
@@ -212,3 +276,107 @@ async def update_status(server: Any, refresh: bool) -> Optional[Dict[str, Any]]:
     except Exception as e:
         logging.info("[pushraker] update status: %s", e)
         return None
+
+
+def register_stream(server: Any, path: str, opener: Any) -> None:
+    """A GET endpoint on Moonraker answered as a stream that goes on for
+    as long as it's read (the camera bridge's video): Moonraker's own
+    endpoints answer with one whole value, so this is a handler of its
+    web server's own kind, behind Moonraker's login as its endpoints are.
+    opener(): awaited, gives (content type, an async iterator of bytes),
+    or raises LookupError with the reason there's nothing to send (404).
+    Raises when this Moonraker has no place for such a handler: the
+    caller then has no stream, and says so."""
+    # Moonraker's web application: a component of its own in current
+    # ones, the server's own before that; found by what it has
+    found = []
+    try:
+        found.append(server.lookup_component("application", None))
+    except Exception:
+        pass
+    found.append(getattr(server, "moonraker_app", None))
+    # (one that keeps no name for it still hands out its methods)
+    for method in ("register_endpoint", "register_static_file_handler",
+                   "register_upload_handler"):
+        found.append(getattr(getattr(server, method, None), "__self__",
+                             None))
+    found += [v for v in list(getattr(server, "__dict__", {}).values())
+              + list((getattr(server, "components", None) or {}).values())]
+    app = next((a for a in found
+                if hasattr(getattr(a, "mutable_router", None),
+                           "add_handler")), None)
+    router = getattr(app, "mutable_router", None)
+    # ...and its handler behind the login: in the application's own
+    # module, or wherever this Moonraker keeps it
+    mods = [sys.modules.get(type(app).__module__)] + [
+        m for n, m in list(sys.modules.items())
+        if n == "app" or n.startswith("moonraker")]
+    base = next((getattr(m, "AuthorizedRequestHandler") for m in mods
+                 if isinstance(getattr(m, "AuthorizedRequestHandler", None),
+                               type)), None)
+    if router is None or base is None:
+        raise RuntimeError(
+            "this Moonraker can't serve a stream (%s)" % (
+                "no web application found; the server has "
+                + ", ".join(sorted(k for k in getattr(server, "__dict__", {})
+                                   if "app" in k.lower() or "rout" in k.lower()))
+                if router is None
+                else "no handler behind its login in "
+                + type(app).__module__))
+
+    class Stream(base):                                 # type: ignore
+        async def get(self) -> None:
+            # (what on_connection_close stops)
+            self._watched = asyncio.current_task()
+            try:
+                await self._pass_on()
+            except asyncio.CancelledError:
+                if self._watched is not None:
+                    raise           # (Moonraker's own doing)
+            finally:
+                self._watched = None
+
+        async def _pass_on(self) -> None:
+            try:
+                kind, parts = await opener()
+            except LookupError as e:
+                self.set_status(404)
+                self.set_header("Content-Type", "text/plain; charset=UTF-8")
+                self.finish(str(e))
+                return
+            self._parts = parts
+            self.set_header("Content-Type", kind)
+            self.set_header("Cache-Control", "no-store")
+            # (nginx in front of Moonraker passes it on as it comes)
+            self.set_header("X-Accel-Buffering", "no")
+            try:
+                async for part in parts:
+                    self.write(part)
+                    await self.flush()
+            except Exception:
+                pass                # (whoever watched has left)
+            finally:
+                await self._end()
+
+        async def _end(self) -> None:
+            parts, self._parts = getattr(self, "_parts", None), None
+            if parts is not None and hasattr(parts, "aclose"):
+                try:
+                    await parts.aclose()
+                except Exception:
+                    pass
+
+        def on_connection_close(self) -> None:
+            # The browser gone: its source is let go now, not when the
+            # next piece comes (a camera that stalled sends none). The
+            # source is waiting for that piece, so it can't be closed:
+            # the task waiting for it is stopped, which closes it
+            task, self._watched = getattr(self, "_watched", None), None
+            if task is not None and not task.done():
+                task.cancel()
+
+        def write_error(self, status_code: int, **kwargs: Any) -> None:
+            self.set_header("Content-Type", "text/plain; charset=UTF-8")
+            self.finish(str(getattr(self, "_reason", "") or status_code))
+    router.add_handler(path, Stream, None)
+

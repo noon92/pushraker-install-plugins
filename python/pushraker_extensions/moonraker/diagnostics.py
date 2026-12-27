@@ -23,9 +23,9 @@ In it:
 - api-check.txt: which parts of Moonraker's API pushraker can use here
   (api_check.py; it changes nothing on the printer).
 
-Everything text is scrubbed of IP and MAC addresses and Wi-Fi names (as
-far as they can be recognised). Names of files, printers and people in
-logs and settings stay."""
+All text is scrubbed (pushraker.scrub), the names of the files in it too;
+what is written as JSON, value by value before it's written. Names of
+files, printers and people in logs and settings stay."""
 
 from __future__ import annotations
 
@@ -40,8 +40,11 @@ import tempfile
 import time
 import urllib.parse
 import zipfile
-from typing import Any, Callable, Dict, List, Optional, Tuple
+import zlib
+from typing import (Any, Callable, Dict, Iterator, List, Optional, Sequence,
+                    Set, Tuple)
 
+from pushraker import scrub as scrubbing
 from pushraker.scrub import literals_from, scrub_text
 
 LOGS_MAX = 150 * 1024 * 1024        # logs, uncompressed
@@ -99,8 +102,9 @@ What's in it
 
 Removed: passwords, keys, tokens, IP and MAC addresses, e-mail
 addresses, phone numbers, card and bank account numbers, notification
-addresses, self-hosted server names, Wi-Fi and host names, user names in
-folder paths, and any file named like a secrets file.
+addresses, self-hosted server names, Wi-Fi and host names, serial numbers,
+user names in folder paths, what a photo's file says besides the picture
+(its place, camera and owner), and any file named like a secrets file.
 
 It may still contain identifying information. Use caution when sharing
 it.
@@ -120,6 +124,56 @@ def scrub(text: str, literals: List[str] = (),
           progress: Optional[Callable[[int], None]] = None) -> str:
     """Any text going into the package (pushraker.scrub)."""
     return scrub_text(text, literals, progress)
+
+
+def as_json(value: Any, literals: Sequence[str] = ()) -> str:
+    """JSON going into the package: its values scrubbed, then written.
+    (With an older Pushraker, which can't: its text scrubbed.)"""
+    data = getattr(scrubbing, "scrub_data", None)
+    if data is None:
+        return scrub(json.dumps(value, indent=1, default=str), literals)
+    return json.dumps(data(value, literals), indent=1, default=str)
+
+
+# A .json file up to this size is read as what it is (it takes several
+# times its size in memory); a larger one is scrubbed as text
+JSON_MAX = 1 << 20
+
+
+def _config(name: str, text: str, literals: Sequence[str]) -> str:
+    """A configuration file's text, scrubbed; as it was, when nothing in
+    it is private."""
+    data = getattr(scrubbing, "scrub_data", None)
+    if data and name.lower().endswith(".json") and len(text) <= JSON_MAX:
+        try:
+            value = json.loads(text)
+            clean = data(value, literals)
+        except (ValueError, RecursionError):
+            return redact(text, literals)       # (not JSON after all)
+        return text if clean == value else \
+            json.dumps(clean, indent=1, ensure_ascii=False)
+    return redact(text, literals)
+
+
+def _entry(folder: str, name: str, literals: Sequence[str],
+           used: Set[str]) -> str:
+    """A file's name in the package, scrubbed as its text is (a print
+    called after the customer's e-mail address)."""
+    named = getattr(scrubbing, "scrub_name", None)
+    return f"{folder}/" + (named(name, literals, used) if named else name)
+
+
+def _pieces(f: Any, size: int) -> Iterator[List[Any]]:
+    """An open file's lines, about `size` at a time."""
+    of = getattr(scrubbing, "pieces", None)
+    if of is not None:
+        yield from of(f, size)
+        return
+    while True:
+        lines = f.readlines(size)
+        if not lines:
+            return
+        yield lines
 
 
 def _line_time(m: "re.Match[str]", now: float) -> Optional[float]:
@@ -196,24 +250,69 @@ def _text_size(path: str) -> int:
 # file into the zip a piece of whole lines at a time, scrubbed on the way;
 # memory stays about PIECE however big the log is
 PIECE = 1 << 20
+# The end of a file's name here when its text starts in the middle of a
+# line (only the last part of a long log): that line goes, as half of it
+# can be the end of a password
+TAIL = "-tail"
 
 
-def _plain(path: str, tmp: str) -> str:
+def _whole_lines(path: str, begin: int = 0) -> int:
+    """The first line's start at `begin` or after it."""
+    with open(path, "rb") as f:
+        if begin:
+            f.seek(begin - 1)
+            if f.read(1) == b"\n":
+                return begin
+        elif not path.endswith(TAIL):
+            return 0
+        while True:
+            piece = f.readline(PIECE)
+            if not piece or piece.endswith(b"\n"):
+                return f.tell()
+
+
+def _plain(path: str, limit: int = FILE_MAX,
+           moved: Optional[Callable[[int], None]] = None) -> str:
     """A downloaded log as plain text on disk: a .gz unpacked into a file
-    next to it, a piece at a time; anything else as it is."""
+    next to it, a piece at a time; anything else as it is. Of what it
+    unpacks to, at least its last `limit` bytes and never more than twice
+    that on the way (a small .gz can hold hundreds of MB). moved(0):
+    called at each piece (it raises to stop: Cancel, a print starting,
+    memory)."""
     with open(path, "rb") as f:
         if f.read(2) != b"\x1f\x8b":
             return path
-    out = path + ".txt"
+    out, before = path + ".txt", path + ".before"
+    whole = False
+    o = open(out, "wb")
     try:
-        with gzip.open(path, "rb") as g, open(out, "wb") as o:
-            shutil.copyfileobj(g, o, PIECE)
-    except (OSError, EOFError, ValueError):
+        with gzip.open(path, "rb") as g:
+            while True:
+                piece = g.read(PIECE)
+                if not piece:
+                    break
+                if o.tell() >= limit:
+                    # (enough after it: what came before it goes)
+                    o.close()
+                    os.replace(out, before)
+                    o = open(out, "wb")
+                o.write(piece)
+                if moved:
+                    moved(0)
+        whole = True
+    except (OSError, EOFError, ValueError, zlib.error):
         # Not really gzip after all, or cut short: what unpacked, or the
         # file as it is
-        if not os.path.exists(out):
-            return path
-    return out
+        pass
+    finally:
+        o.close()
+    if os.path.exists(before):
+        with open(before, "ab") as b, open(out, "rb") as f:
+            shutil.copyfileobj(f, b, PIECE)
+        os.replace(before, out)
+        os.replace(out, out + TAIL)
+        return out + TAIL
+    return out if whole or os.path.getsize(out) else path
 
 
 def _recent_from(path: str, begin: int = 0, now: Optional[float] = None,
@@ -255,9 +354,8 @@ def _stream_into(z: "zipfile.ZipFile", arc: str, path: str, begin: int,
     with open(path, "rb") as f, z.open(info, "w", force_zip64=True) as out:
         f.seek(begin)
         left = None if end is None else max(0, end - begin)
-        while left is None or left > 0:
-            lines = f.readlines(PIECE if left is None else min(PIECE, left))
-            if not lines:
+        for lines in _pieces(f, PIECE if left is None else min(PIECE, left)):
+            if left == 0:
                 break
             raw = b"".join(lines)
             if left is not None:
@@ -271,10 +369,25 @@ def _stream_into(z: "zipfile.ZipFile", arc: str, path: str, begin: int,
                 moved(0)
 
 
+# The folder it works in (its name's start)
+WORK = "pushraker-diag-"
+
+
+def _sweep(folder: str) -> None:
+    """Working folders left in `folder` (one run at a time: none is in
+    use)."""
+    for n in os.listdir(folder):
+        if n.startswith(WORK):
+            shutil.rmtree(os.path.join(folder, n), ignore_errors=True)
+
+
 async def collect(client: Any, extra: Dict[str, Any], version: str,
                   printer: str, run_in_thread: Callable[..., Any],
                   progress: Optional[Callable[..., None]] = None,
-                  out_path: str = "") -> Tuple[str, Any]:
+                  out_path: str = "",
+                  now: Optional[datetime.datetime] = None,
+                  literals: Sequence[str] = ()
+                  ) -> Tuple[str, Any]:
     """(file name, the .zip): with `out_path`, the .zip written there, a
     piece at a time, and that path given back (never all of it in memory);
     without, its bytes (an older caller). `client`: the connector's
@@ -282,10 +395,17 @@ async def collect(client: Any, extra: Dict[str, Any], version: str,
     `extra`: pushraker.json; `run_in_thread`: the work that isn't I/O
     (unzipping, scrubbing, zipping) at the lowest priority; `progress`:
     told how far along it is (0 to 100) and the stage, "gathering" then
-    "anonymizing" (the page's progress bar)."""
-    tmp = tempfile.mkdtemp(prefix="pushraker-diag-")
-    notes: List[str] = []
+    "anonymizing" (the page's progress bar); `now`: when it was asked for,
+    in the settings' time zone (its name); `literals`: more to remove
+    wherever it is (the settings' own names)."""
     on_printer = bool(extra.get("on_printer"))
+    # (on a printer beside the .zip, on the disk Pushraker found the room
+    # on: its /tmp is often memory. One left by a power cut goes first)
+    beside = os.path.dirname(out_path) if on_printer and out_path else ""
+    if beside:
+        await run_in_thread(_sweep, beside)
+    tmp = tempfile.mkdtemp(prefix=WORK, dir=beside or None)
+    notes: List[str] = []
     logs_max = PRINTER_LOGS_MAX if on_printer else LOGS_MAX
     file_max = PRINTER_FILE_MAX if on_printer else FILE_MAX
     gcode_max = PRINTER_FILE_MAX if on_printer else FILE_MAX * 4
@@ -314,6 +434,7 @@ async def collect(client: Any, extra: Dict[str, Any], version: str,
         try:
             files = await client.http_json("GET",
                                            "/server/files/list?root=logs")
+            files = [f for f in files or [] if not _not_a_log(f.get("path"))]
             total = 0
             since = time.time() - LOG_DAYS * 86400
             old = [f for f in files or []
@@ -338,7 +459,7 @@ async def collect(client: Any, extra: Dict[str, Any], version: str,
                 if size > file_max:
                     # A long log: its newest part (a compressed one can't
                     # be cut)
-                    dest = os.path.join(tmp, f"log{len(logs)}")
+                    dest = os.path.join(tmp, f"log{len(logs)}{TAIL}")
                     if total + file_max <= logs_max \
                             and not f["path"].endswith(".gz") \
                             and await client.download(
@@ -415,15 +536,18 @@ async def collect(client: Any, extra: Dict[str, Any], version: str,
         at(85)
         api = await run_in_thread(_api_check, client.url, client.headers())
         at(100)
-        made = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
-        stamp = datetime.datetime.now().strftime("%Y-%m-%d-%H%M")
+        # (now: when it was asked for, in the settings' time zone)
+        now = now or datetime.datetime.now()
+        made = now.strftime("%Y-%m-%d %H:%M")
+        stamp = now.strftime("%Y-%m-%d-%H%M")
         name = re.sub(r"[^A-Za-z0-9._-]+", "-", printer).strip("-") \
             or "printer"
         at(0, "anonymizing")
         dest = out_path or os.path.join(tmp, "out.zip")
         await run_in_thread(_zip, state, logs, configs, gcode, api,
                             extra, notes, made, version, printer,
-                            lambda pct: at(pct, "anonymizing"), dest, tmp)
+                            lambda pct: at(pct, "anonymizing"), dest, tmp,
+                            literals)
         at(100, "anonymizing")
         fname = f"pushraker-diagnostics-{name}-{stamp}.zip"
         if out_path:
@@ -453,6 +577,15 @@ def _api_check(url: str, headers: Dict[str, str]) -> str:
                                   bad else f"{len(bad)} problem(s): "
                                   + "; ".join(bad)))
     return "\n".join(ac.lines) + "\n"
+
+
+def _not_a_log(name: Any) -> bool:
+    """A file in the logs folder that isn't one: Pushraker's own last
+    diagnostics file (it is kept there to be downloaded) or the one being
+    made, or any other archive. Read as text it is unreadable, and large."""
+    base = os.path.basename(str(name or "")).lower()
+    return base.startswith("pushraker-diagnostics-") or \
+        base.endswith((".zip", ".part", ".tar", ".tgz", ".7z", ".tar.gz"))
 
 
 def _debug_log(name: Any) -> str:
@@ -494,7 +627,7 @@ def _read(path: str, name: str, limit: int = FILE_MAX) -> str:
                     while size - len(kept[0]) >= limit:
                         size -= len(kept.pop(0))
             raw = b"".join(kept)[-limit:]
-        except (OSError, EOFError, ValueError):
+        except (OSError, EOFError, ValueError, zlib.error):
             f.seek(0)
             raw = f.read()
     return raw.decode("utf-8", "replace")
@@ -522,18 +655,18 @@ def _zip(state: Dict[str, Any], logs: List[Tuple[str, str]],
          configs: List[Tuple[str, str]], gcode: Any, api: str,
          extra: Dict[str, Any], notes: List[str], made: str, version: str,
          printer: str, say: Optional[Callable[[int], None]] = None,
-         dest: str = "", tmp: str = "") -> Any:
+         dest: str = "", tmp: str = "",
+         more: Sequence[str] = ()) -> Any:
     """The .zip, written to `dest` a piece at a time (bytes when there's
     no `dest`: an older caller). Compressed at the lightest level: logs
     shrink nearly as much, for a fraction of a small printer's CPU."""
-    literals = literals_from(state)
+    literals = literals_from(state) + list(more)
     buf: Any = dest or io.BytesIO()
-    tmp = tmp or os.path.dirname(dest) or tempfile.gettempdir()
     gcode_note = ""
     # Progress by how much text is anonymized, of about how much there is
-    states = {path: json.dumps(value, indent=1, default=str)
-              for path, value in state.items()}
-    total = max(1, sum(len(t) for t in states.values())
+    sizes = {path: len(json.dumps(value, default=str))
+             for path, value in state.items()}
+    total = max(1, sum(sizes.values())
                 + sum(_text_size(p) for _, p in logs + configs)
                 + (min(_text_size(gcode[1]), GCODE_MAX)
                    if gcode and gcode[1] else 0))
@@ -544,29 +677,31 @@ def _zip(state: Dict[str, Any], logs: List[Tuple[str, str]],
             say(min(99, int(100 * (done[0] + n) / total)))
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED,
                          compresslevel=1) as z:
+        used: Dict[str, Set[str]] = {"logs": set(), "config": set()}
+
         def put(name: str, text: str) -> None:
             z.writestr(name, scrub(text, literals, moved))
             done[0] += len(text)
             moved(0)
-        for path, text in states.items():
+        for path, value in state.items():
             fname = re.sub(r"[^A-Za-z0-9._-]+", "_", path.strip("/"))[:80]
-            put(f"state/{fname}.json", text)
-        put("pushraker.json", json.dumps(extra, indent=1, default=str))
+            z.writestr(f"state/{fname}.json", as_json(value, literals))
+            done[0] += sizes[path]
+            moved(0)
+        z.writestr("pushraker.json", as_json(extra, literals))
         limit = PRINTER_FILE_MAX if extra.get("on_printer") else FILE_MAX
         whole = set(extra.get("whole_logs") or [])
         for name, path in logs:
             if name in whole:
                 # Many MB: scrubbed and written a piece at a time (whole
                 # lines), never all of it in memory
-                info = zipfile.ZipInfo("logs/" + name,
-                                       time.localtime()[:6])
+                info = zipfile.ZipInfo(
+                    _entry("logs", name, literals, used["logs"]),
+                    time.localtime()[:6])
                 info.compress_type = zipfile.ZIP_DEFLATED
                 with open(path, encoding="utf-8", errors="replace") as f, \
                         z.open(info, "w", force_zip64=True) as out:
-                    while True:
-                        lines = f.readlines(1 << 20)
-                        if not lines:
-                            break
+                    for lines in _pieces(f, 1 << 20):
                         text = "".join(lines)
                         out.write(scrub(text, literals,
                                         moved).encode("utf-8"))
@@ -575,10 +710,12 @@ def _zip(state: Dict[str, Any], logs: List[Tuple[str, str]],
                 continue
             # Its last `limit` bytes, from where its last days start, a
             # piece at a time (a .gz unpacked to disk first)
-            plain = _plain(path, tmp)
+            plain = _plain(path, limit, moved)
             size = os.path.getsize(plain)
-            begin = _recent_from(plain, max(0, size - limit))
-            _stream_into(z, "logs/" + re.sub(r"\.gz$", "", name), plain,
+            begin = _recent_from(plain, _whole_lines(
+                plain, max(0, size - limit)))
+            _stream_into(z, _entry("logs", re.sub(r"\.gz$", "", name),
+                                   literals, used["logs"]), plain,
                          begin, None, literals, moved, done)
             if plain != path:
                 try:
@@ -586,20 +723,22 @@ def _zip(state: Dict[str, Any], logs: List[Tuple[str, str]],
                 except OSError:
                     pass
         for name, path in configs:
-            put("config/" + name, _read(path, name))
+            text = _read(path, name)
+            z.writestr(_entry("config", name, literals, used["config"]),
+                       _config(name, text, literals))
+            done[0] += len(text)
+            moved(0)
         if gcode:
             fname, path, meta = gcode
-            base = os.path.basename(fname)
-            put(f"gcode/{base}.metadata.json", json.dumps(meta, indent=1,
-                                                          default=str))
+            base = _entry("gcode", os.path.basename(fname), literals, set())
+            z.writestr(f"{base}.metadata.json", as_json(meta, literals))
             if path:
                 whole = os.path.getsize(path) <= GCODE_MAX
                 if whole:
-                    _stream_into(z, f"gcode/{base}", path, 0, None,
+                    _stream_into(z, base, path, 0, None,
                                  literals, moved, done)
                 else:
-                    _gcode_excerpt(z, f"gcode/{base}.excerpt", path,
-                                   literals)
+                    _gcode_excerpt(z, f"{base}.excerpt", path, literals)
                 gcode_note = "" if whole else \
                     " (start, filament and tool changes, and end: too big " \
                     "to include whole)"
@@ -607,8 +746,8 @@ def _zip(state: Dict[str, Any], logs: List[Tuple[str, str]],
         z.writestr("README.txt", README.format(
             made=made, version=version, printer=printer,
             gcode_note=gcode_note,
-            notes=("\nNotes\n" + "\n".join("- " + n for n in notes) + "\n")
-            if notes else ""))
+            notes=scrub("\nNotes\n" + "\n".join("- " + n for n in notes)
+                        + "\n", literals) if notes else ""))
     return dest if dest else buf.getvalue()
 
 
@@ -634,10 +773,7 @@ def _gcode_excerpt(z: "zipfile.ZipFile", arc: str, path: str,
         if piece:
             out.write(scrub("".join(piece), literals).encode("utf-8"))
         out.write(b"\n; ----- the last 2 MB -----\n")
-        f.seek(max(0, size - 2 * 1024 * 1024))
-        while True:
-            lines = f.readlines(PIECE)
-            if not lines:
-                break
+        f.seek(_whole_lines(path, max(0, size - 2 * 1024 * 1024)))
+        for lines in _pieces(f, PIECE):
             out.write(scrub(b"".join(lines).decode("utf-8", "replace"),
                             literals).encode("utf-8"))

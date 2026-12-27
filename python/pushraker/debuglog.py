@@ -34,6 +34,8 @@ import os
 import time
 from typing import Any, Callable, Dict, List, Optional
 
+from . import diskroom, i18n, old_defaults
+
 NAME = "pushraker.log"
 STANDARD_BYTES = 5 * 1024 * 1024
 BACKUPS = 1
@@ -116,6 +118,9 @@ def use_handler(h: logging.handlers.RotatingFileHandler) -> None:
     if handler is not None:
         recording_log.removeHandler(handler)
     handler = h
+    # (nothing written while the disk is almost full: diskroom.py. What
+    # Moonraker or the console logs isn't Pushraker's file)
+    h.addFilter(lambda _r: not diskroom.low(os.path.dirname(h.baseFilename)))
     recording_log.addHandler(h)
     _apply()
 
@@ -145,7 +150,10 @@ def load(path: str) -> None:
     global debug_mb
     try:
         with open(path + "_mb", encoding="utf-8") as f:
-            debug_mb = min(max(int(f.read().strip()), MB_MIN), MB_MAX)
+            said = f.read()
+        # (without a line's end: from when the default was written too)
+        if said != str(old_defaults.DEBUG_MB):
+            debug_mb = min(max(int(said.strip()), MB_MIN), MB_MAX)
     except (OSError, ValueError):
         pass
     if os.path.isfile(path):
@@ -179,19 +187,33 @@ def clear() -> int:
     return freed
 
 
+def drop_old() -> int:
+    """The disk is almost full: the log's older file deleted. Bytes
+    freed."""
+    if handler is None:
+        return 0
+    freed = 0
+    handler.acquire()
+    try:
+        for i in range(1, (handler.backupCount or 0) + 1):
+            p = f"{handler.baseFilename}.{i}"
+            try:
+                n = os.path.getsize(p)
+                os.remove(p)
+                freed += n
+            except OSError:
+                pass
+    finally:
+        handler.release()
+    return freed
+
+
 def free_mb() -> int:
     """Free space where the log is kept, in MB (-1: unknown)."""
-    import shutil
-    where = os.path.dirname(handler.baseFilename) if handler is not None \
-        else os.path.dirname(state_file)
-    # (a folder not made yet: the one it will be made in)
-    where = os.path.abspath(where or ".")
-    while not os.path.isdir(where) and os.path.dirname(where) != where:
-        where = os.path.dirname(where)
-    try:
-        return int(shutil.disk_usage(where).free // (1024 * 1024))
-    except (OSError, ValueError):
-        return -1
+    sp = diskroom.read(
+        os.path.dirname(handler.baseFilename) if handler is not None
+        else os.path.dirname(state_file))
+    return int(sp.free // diskroom.MB) if sp else -1
 
 
 def set_mb(mb: Any) -> None:
@@ -201,15 +223,20 @@ def set_mb(mb: Any) -> None:
     try:
         mb = int(str(mb).strip())
     except (TypeError, ValueError):
-        raise ValueError("Maximum log size: a whole number of MB")
+        raise ValueError(i18n.t("srv.log.size_number"))
     if not MB_MIN <= mb <= MB_MAX:
-        raise ValueError(f"Maximum log size: {MB_MIN} to {MB_MAX} MB")
+        raise ValueError(i18n.t("srv.log.size", min=MB_MIN, max=MB_MAX))
     debug_mb = mb
     if state_file:
         try:
             os.makedirs(os.path.dirname(state_file), exist_ok=True)
-            with open(state_file + "_mb", "w", encoding="utf-8") as f:
-                f.write(str(mb))
+            if mb == DEBUG_MB:
+                # (at its default: follows a later version's)
+                if os.path.exists(state_file + "_mb"):
+                    os.remove(state_file + "_mb")
+            else:
+                with open(state_file + "_mb", "w", encoding="utf-8") as f:
+                    f.write(f"{mb}\n")
         except OSError:
             pass
     _apply()

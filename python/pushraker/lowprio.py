@@ -21,9 +21,10 @@ from __future__ import annotations
 
 import asyncio
 import os
+import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Dict, Optional
 
 NICE = 19
 WORKERS = 8
@@ -53,6 +54,15 @@ def preexec() -> None:
         pass
 
 
+def started() -> Dict[str, Any]:
+    """subprocess's arguments for a program started at the lowest CPU
+    priority (Windows takes no preexec_fn, and refuses to start it)."""
+    if os.name == "nt":
+        return {"creationflags": getattr(subprocess,
+                                         "IDLE_PRIORITY_CLASS", 0x40)}
+    return {"preexec_fn": preexec}
+
+
 # False: run_in_thread as the wrapped loop does it (the main test suite's
 # stand-in runs work in place, so notifications come out in a set order)
 USE_POOL = True
@@ -60,6 +70,18 @@ USE_POOL = True
 POOL = ThreadPoolExecutor(max_workers=WORKERS,
                           thread_name_prefix="pushraker",
                           initializer=lower_this_thread)
+
+
+# Cameras have threads of their own: one that hangs, or a few, must not
+# hold up what sends the notifications
+PICTURES = ThreadPoolExecutor(max_workers=WORKERS,
+                              thread_name_prefix="pushraker-picture",
+                              initializer=lower_this_thread)
+
+
+# i18n.py puts its own here: the language a request asked for goes along
+# into the thread it waits for
+carry: Callable[[Any], Any] = lambda fn: fn
 
 
 class Loop:
@@ -73,12 +95,22 @@ class Loop:
         return getattr(self._loop, name)
 
     async def run_in_thread(self, fn: Callable[..., Any], *args: Any) -> Any:
+        return await self._run(POOL, fn, *args)
+
+    async def take_picture(self, fn: Callable[..., Any], *args: Any) -> Any:
+        """run_in_thread, for what waits for a camera."""
+        return await self._run(PICTURES, fn, *args)
+
+    async def _run(self, pool: ThreadPoolExecutor, fn: Callable[..., Any],
+                   *args: Any) -> Any:
+        fn = carry(fn)
         if not USE_POOL:
             return await self._loop.run_in_thread(fn, *args)
-        return await asyncio.get_event_loop().run_in_executor(POOL, fn,
+        return await asyncio.get_event_loop().run_in_executor(pool, fn,
                                                               *args)
 
 
 async def run(fn: Callable[..., Any], *args: Any) -> Any:
     """fn(*args) on one of pushraker's low-priority threads."""
-    return await asyncio.get_event_loop().run_in_executor(POOL, fn, *args)
+    return await asyncio.get_event_loop().run_in_executor(POOL, carry(fn),
+                                                          *args)

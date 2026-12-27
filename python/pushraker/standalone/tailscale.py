@@ -31,6 +31,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import aiohttp
 
+from .. import i18n
+
 SOCKET = os.environ.get("PUSHRAKER_TAILSCALE_SOCKET",
                         "/var/run/tailscale/tailscaled.sock")
 # 4via6: fd7a:115c:a1e0:b1a:0:<site>:<IPv4 as two 16-bit groups>
@@ -114,21 +116,21 @@ async def reach(route: str, port: Optional[int] = None,
                 timeout: float = 3) -> Tuple[bool, str]:
     """Whether a printer answers on its 4via6 address (the route without
     /128): a TCP connection, or a refusal, on its UI port or a printer
-    port. Like a ping, without needing ping."""
+    port; and why not. Like a ping, without needing ping."""
     addr = route.split("/")[0]
     ports = [port] if port else []
     ports += [p for p in TEST_PORTS if p not in ports]
-    last = "no answer"
+    last = i18n.t("srv.host.ts.no_answer")
     for p in ports:
         try:
             _r, w = await asyncio.wait_for(
                 asyncio.open_connection(addr, p), timeout)
             w.close()
-            return True, f"answered on port {p}"
+            return True, ""
         except ConnectionRefusedError:
-            return True, f"answered (port {p} closed)"
+            return True, ""
         except asyncio.TimeoutError:
-            last = "no answer"
+            last = i18n.t("srv.host.ts.no_answer")
             break       # no route: every port would time out the same way
         except OSError as e:
             last = e.strerror or str(e)

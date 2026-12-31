@@ -27,6 +27,7 @@ import collections
 import configparser
 import contextlib
 import datetime
+import errno
 import hashlib
 from html import escape as html_escape
 import hmac
@@ -39,6 +40,7 @@ import urllib.parse
 import secrets
 import shutil
 import socket
+import sys
 import tempfile
 import threading
 import time
@@ -46,18 +48,18 @@ import unicodedata
 import zlib
 from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
 
-from aiohttp import web
-
 from .. import __version__, extensions, history, lowprio, macros, selfupdate
 from .. import debuglog, diagsend, i18n, livepage, old_defaults, resources
-from .. import addresses, applite, diskroom, door, wholefile, within
+from .. import addresses, diskroom, door, sending, webclient, wholefile
+from .. import within
 from .. import obico as obicomod
 from .. import scrub as scrubmod
 from . import tailscale
 from ..discover import netloc
 from ..extensions import download_size, harness_line, is_connector
 from .. import settings as cfgmod
-from . import hostlog, scan
+from . import earlier, hostlog, scan
+from . import webserver as web
 from .identity import Identity
 
 # How pushraker reaches a printer from here is a harness of its own (a
@@ -114,6 +116,10 @@ def connector(name: str = CONNECTOR) -> Any:
 log = logging.getLogger(__name__)
 
 PORT = 4665
+# Seconds from being told to stop until it has, at most
+STOP_WITHIN = 7.5
+# The oldest Tornado standalone is made for (pyproject.toml)
+TORNADO = (6, 6, 2) if sys.version_info >= (3, 11) else (6, 5, 10)
 CONFIG = "standalone.json"     # Pushraker's own record (printers, password)
 # The settings a person edits by hand: the same name as on a printer
 HAND_CONF = "pushraker.conf"
@@ -180,6 +186,9 @@ LOGIN_ALERT_WINDOW = 180.
 LOGIN_ALERT_PER_HOUR = 3
 LOGIN_ALERT_GAP = 3600. / LOGIN_ALERT_PER_HOUR
 HOOK_KEYLESS_BODY = 64 * 1024  # a webhook body read before its key is known
+HOOK_BODY = 3 * 1024 * 1024    # ...and with its key: a picture as base64 and
+                               # the text (component.API_PICTURE_MAX,
+                               # HOOK_TEXT_MAX), with room to spare
 SENDING_THREADS = 32       # for every printer together
 OPEN_BODY = 16 * 1024      # what anybody may send without the password: the
                            # login's form, a link's key. (800 KB of small
@@ -569,6 +578,10 @@ class Printer:
             man.get("name") or model)
 
 
+class _HookLarge(Exception):
+    """An incoming webhook's request over HOOK_BODY."""
+
+
 class Host:
     def __init__(self, data_dir: str, port: Optional[int] = None) -> None:
         self.data_dir = os.path.abspath(data_dir)
@@ -681,7 +694,8 @@ class Host:
             cp = configparser.ConfigParser(interpolation=None,
                                            inline_comment_prefixes=("#",))
             try:
-                cp.read(self.hand_path, encoding="utf-8")
+                # (Windows' Notepad can put a mark at its start)
+                cp.read(self.hand_path, encoding="utf-8-sig")
                 sec = dict(cp["pushraker"]) if cp.has_section("pushraker") \
                     else {}
             except (configparser.Error, OSError, UnicodeDecodeError) as e:
@@ -831,6 +845,9 @@ class Host:
         p.component.dnd_zones = lambda: {
             q.id: q.component._local_now()
             for q in self.printers.values()}
+        p.component.dnd_lit = lambda: [
+            q.id for q in self.printers.values()
+            if q.component.lights_pictures()]
         # Plugins turned off for this printer (Plugins › Settings)
         p.component.plugins_off = lambda pid=p.id: (
             self.conf.get("plugins_off") or {}).get(pid) or ()
@@ -1351,9 +1368,10 @@ class Host:
         return app
 
     async def _startup(self, _app: web.Application) -> None:
-        import aiohttp
-        self.session = aiohttp.ClientSession()
-        applite.threads(SENDING_THREADS)
+        self.session = webclient.ClientSession()
+        within.on_again()       # (one stopped in this process before)
+        earlier.ready()
+        sending.threads(SENDING_THREADS)
         # (its own computer, as the printers' pages and a phone reach it)
         obicomod.LINK.own = lambda: str(self.conf.get("address") or "")
         # (debug logging: the memory in use every 30 s)
@@ -1595,7 +1613,6 @@ class Host:
         if self.session is not None:
             await self.session.close()
 
-    @web.middleware
     async def _framing(self, request: web.Request, handler: Any) -> Any:
         """Every answer says that only Pushraker's own pages may show it
         in a frame (another site's page with the settings in a frame,
@@ -1621,7 +1638,6 @@ class Host:
             resp.headers.setdefault("Content-Security-Policy",
                                     "frame-ancestors 'self'")
 
-    @web.middleware
     async def _auth(self, request: web.Request, handler: Any) -> Any:
         hook = bool(HOOK.match(request.path))
         if not ANY_NAME.match(request.path) and not door.known_name(
@@ -1643,6 +1659,9 @@ class Host:
                     or request.content_length > OPEN_BODY):
             return web.json_response({"error": {
                 "message": i18n.t("srv.host.door.large")}}, status=413)
+        if OPEN.match(request.path) and not hook:
+            # (unpacked: 16 KB can be 16 MB)
+            request.limit(OPEN_BODY)
         if OPEN.match(request.path) or self.authorised(request):
             # (?lang=: from a page opened as ?klingon; its answer's texts
             # in it, i18n.asked)
@@ -2093,9 +2112,10 @@ class Host:
 
     @staticmethod
     def _login_line(p: Printer, said: str) -> web.Response:
-        return web.json_response({"line": i18n.t(
-            "srv.host.printer.login.connected")
-            if p.client.connected.is_set() else i18n.t(
+        # (waits: the page says only that, not that all is well)
+        there = p.client.connected.is_set()
+        return web.json_response({"waits": not there, "line": i18n.t(
+            "srv.host.printer.login.connected") if there else i18n.t(
                 "srv.host.printer.login.waiting", error=said or i18n.t(
                     "srv.host.printer.login.trying"))})
 
@@ -2271,11 +2291,18 @@ class Host:
             self.save()
         return web.json_response({"agreed": bool(self.conf.get("agreed"))})
 
+    @staticmethod
+    def _opened_at(request: web.Request) -> str:
+        """The address a browser used. (Docker: not the container's own,
+        which nothing else can reach.)"""
+        return "" if in_docker() and not request.headers.get("Host") else \
+            request.host
+
     async def _network(self, request: web.Request) -> str:
         """The network Scan looks through."""
-        await scan.learn_name(request.host or "")
+        await scan.learn_name(self._opened_at(request))
         return scan.network_guess(
-            request.host or "", str(self.conf.get("address") or ""),
+            self._opened_at(request), str(self.conf.get("address") or ""),
             in_docker())
 
     # The page was opened at the Pushraker address since Pushraker started
@@ -2288,20 +2315,21 @@ class Host:
         One seen at another address can be an SSH tunnel's or a proxy's: it
         counts only in Docker, until the page was opened at the Pushraker
         address (public_port_at), and when it's Pushraker's own port."""
-        seen = browser_port(request.host or "")
+        opened = self._opened_at(request)
+        seen = browser_port(opened)
         if not seen or request.headers.get(
                 "X-Forwarded-Proto", "").lower() == "https":
             return          # (the links are http://)
         addr = str(self.conf.get("address") or "").lower()
         there = bool(addr) and \
-            browser_host(request.host or "").lower() == addr
+            browser_host(opened).lower() == addr
         if not there:
             if in_docker():
                 # (known from before this start: a container made anew can
                 # have another -p. A tunnel ends at this computer)
                 if addr and self.conf.get("public_port_at") == addr and (
                         self._port_seen
-                        or not browser_host(request.host or "")):
+                        or not browser_host(opened)):
                     return
             elif seen != int(self.conf.get("port") or PORT):
                 return
@@ -2317,7 +2345,7 @@ class Host:
         if not self.conf.get("address"):
             # The pushraker address, by default: the one this browser used
             # (not a loopback: a printer can't reach that)
-            guess = browser_host(request.host or "")
+            guess = browser_host(self._opened_at(request))
             if guess:
                 self.conf["address"] = guess
                 changed = True
@@ -3149,7 +3177,10 @@ class Host:
         prog: Dict[str, int] = {"done": 0, "total": 0}
 
         async def run(_say: Any) -> Any:
-            found = await scan.scan(self.session, network, progress=prog)
+            try:
+                found = await scan.scan(self.session, network, progress=prog)
+            finally:
+                resources.trim_aside(collect=True)
             for f in found:
                 f["added"] = any(scan.same_printer(f, p.conf)
                                  for p in self.printers.values())
@@ -4970,12 +5001,27 @@ class Host:
         return resp
 
     @staticmethod
+    async def _hook_body(request: web.Request) -> bytes:
+        """What an incoming webhook sent. More than HOOK_BODY: _HookLarge,
+        unread when it says its size, else once that much has come (as it is
+        unpacked). Without its key in the address, HOOK_KEYLESS_BODY."""
+        most = HOOK_BODY if request.query.get("key") else HOOK_KEYLESS_BODY
+        if (request.content_length or 0) > most:
+            raise _HookLarge
+        body = bytearray()
+        async for part in request.content.iter_chunked(64 * 1024):
+            body += part
+            if len(body) > most:
+                raise _HookLarge
+        return bytes(body)
+
+    @staticmethod
     def hook_may_send(p: Printer, request: web.Request) -> bool:
         """Whether an incoming webhook's body is read: its key (in the
         address, where Copy puts it) is one of this printer's. A key
         sent in the body instead is looked for only in a small body."""
         key = request.query.get("key")
-        if key is None:
+        if not key:
             size = request.content_length
             return size is not None and size <= HOOK_KEYLESS_BODY
         return p.component._hook_for(str(key)) is not None
@@ -5037,12 +5083,19 @@ class Host:
             await p.component._settings_early()
         if path.endswith("/hook") and not self.hook_may_send(p, request):
             # The key is checked before the body is read: anyone can
-            # reach an incoming webhook, and a body can be 20 MB
+            # reach an incoming webhook
             return web.json_response({"error": {"message": "unknown key"}},
                                      status=401)
         if request.can_read_body:
             try:
-                body = await request.json()
+                body = json.loads(await self._hook_body(request)) \
+                    if path.endswith("/hook") else await request.json()
+            except _HookLarge:
+                p.component._hook_large(str(request.query.get("key") or ""))
+                return web.json_response({"error": {
+                    "message": f"over {HOOK_BODY // (1024 * 1024)} MB"
+                    if request.query.get("key") else
+                    f"over {HOOK_KEYLESS_BODY // 1024} KB"}}, status=413)
             except Exception:
                 body = None
             if isinstance(body, dict):
@@ -5108,11 +5161,53 @@ def open_at(bind: str, port: int) -> str:
     return f"http://{where}:{port}/"
 
 
+def forget_password(data_dir: str) -> str:
+    """Pushraker's own password, forgotten by its owner: taken out of the
+    settings while Pushraker is stopped. What to say; SystemExit: it can't
+    be done."""
+    if not os.path.isfile(os.path.join(data_dir, "standalone.json")):
+        raise SystemExit(f"No Pushraker settings in {data_dir}")
+    host = Host(data_dir)
+    if not host.conf.get("password"):
+        return "Pushraker has no password."
+    try:
+        with socket.create_connection(("127.0.0.1", int(host.conf["port"])),
+                                      2.):
+            # (it would write the password back)
+            raise SystemExit("Stop Pushraker first, then run this again.")
+    except OSError:
+        pass
+    host.conf["password"] = None
+    # (whoever is logged in isn't any more)
+    host.conf["secret"] = secrets.token_hex(32)
+    try:
+        host.save()
+    except OSError as e:
+        raise SystemExit(f"{host.path} can't be written: {e}")
+    return "The password was removed. Start Pushraker again."
+
+
+def old_tornado() -> str:
+    """What to say of a Tornado older than TORNADO ("" when it isn't):
+    installed by hand, or left by 0.5.0b2's own update (pip brings the right
+    one with pushraker[standalone], which it didn't ask for)."""
+    import tornado
+    if tuple(tornado.version_info[:3]) >= TORNADO:
+        return ""
+    return (f"Tornado {tornado.version} is older than Pushraker needs "
+            f"({'.'.join(map(str, TORNADO))}): some connections may fail or "
+            f"never end. To update it: {sys.executable} -m pip install "
+            "--upgrade tornado")
+
+
 def run(data_dir: str, port: Optional[int] = None,
         bind: str = "0.0.0.0") -> None:
     # glibc keeping less freed memory (resources.lean_malloc)
     resources.lean_malloc()
     hostlog.setup(data_dir)
+    old = old_tornado()
+    if old:
+        log.warning("[pushraker] %s", old)
     host = Host(data_dir, port)
     try:
         host.save()
@@ -5123,14 +5218,39 @@ def run(data_dir: str, port: Optional[int] = None,
                   "settings as they are", host.path, e)
     host.bind = bind
 
+    def _end_by(seconds: float) -> None:
+        """Ended by then, whatever still keeps a thread (a name that is
+        being looked up can't be stopped): Docker kills after 10 seconds.
+        What is written is written whole or not at all."""
+        def end() -> None:
+            time.sleep(seconds)
+            log.info("[pushraker] stopped, with something still under way")
+            logging.shutdown()
+            os._exit(0)
+        threading.Thread(target=end, name="stop", daemon=True).start()
+
     async def main() -> None:
         import signal
         host.runner = web.AppRunner(host.app())
         await host.runner.setup()
         host.site = web.TCPSite(host.runner, bind, int(host.conf["port"]))
-        await host.site.start()
+        try:
+            await host.site.start()
+        except OSError as e:
+            await host.runner.cleanup()
+            if e.errno != errno.EADDRINUSE:
+                raise SystemExit(
+                    f"Pushraker can't listen on {bind or 'any address'}, "
+                    f"port {host.conf['port']}: {e.strerror or e}")
+            raise SystemExit(
+                f"Port {host.conf['port']} is in use. If Pushraker is running "
+                "already, open its page or stop it first. To start another "
+                "one, add --port and another number.")
         print(f"Open {open_at(bind, int(host.conf['port']))}\n"
               f"Pushraker {__version__}, data: {host.data_dir}", flush=True)
+        # (a Pushraker that wasn't compiled when it was installed is compiled
+        # by this start, 40 MB; on a printer: component_init)
+        resources.trim_aside()
         stop = asyncio.Event()
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGINT, signal.SIGTERM):
@@ -5140,6 +5260,7 @@ def run(data_dir: str, port: Optional[int] = None,
                 pass
         try:
             await stop.wait()
+            _end_by(STOP_WITHIN)
         finally:
             await host.runner.cleanup()
 
@@ -5162,14 +5283,18 @@ input{width:100%;box-sizing:border-box;padding:9px;border-radius:6px;
 border:1px solid #555;background:#1a1a1a;color:#e0e0e0;font-size:15px}
 button{margin-top:12px;width:100%;padding:9px;border:0;border-radius:6px;
 background:#2e7d32;color:#fff;font-size:15px;cursor:pointer}
-.err{color:#e57373;font-size:14px}</style></head><body>
+.err{color:#e57373;font-size:14px}.fg{margin:14px 0 0;font-size:13px}
+a{color:#4fc3f7}</style></head><body>
 <form method="post" onsubmit="this.action=location.href"><h1>Pushraker</h1><!--err-->
 <input type="password" name="password" placeholder="[[t:login.password]]" autofocus
 autocomplete="current-password" aria-label="[[t:login.password.label]]">
-<button>[[t:login.go]]</button></form></body></html>"""
+<button>[[t:login.go]]</button>
+<p class="fg"><a href="<!--forgot-->" target="_blank" rel="noopener">[[t:login.forgot]]</a></p></form></body></html>"""
 
 # The login page gets the same tab icon as the others
-LOGIN_HTML = LOGIN_HTML.replace("<!--icon-->", ICON_LINK)
+LOGIN_HTML = LOGIN_HTML.replace("<!--icon-->", ICON_LINK).replace(
+    "<!--forgot-->", extensions.docs_address(
+        "docs/tailscale.md#forgotten-password"))
 
 # The printers page: the Pushraker tab (standalone/home.html), with the
 # printer settings page's own styles put in, so every page looks the same

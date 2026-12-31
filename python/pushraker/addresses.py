@@ -14,20 +14,17 @@ from __future__ import annotations
 
 import ipaddress
 import re
+import unicodedata
 from typing import Any, List, Optional
 from urllib.parse import SplitResult, urlsplit
-
-try:
-    import idna                 # (comes with requests)
-except ImportError:
-    idna = None  # type: ignore[assignment]
 
 # (an underscore isn't in the standard, and is in many a Docker name)
 _LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9])?")
 # A path as it goes into an address
 _PATH = re.compile(r"(?:[A-Za-z0-9._~!$&'()*+,;=:@/-]|%[0-9A-Fa-f]{2})*")
-# (one may have an apostrophe, but Apprise takes what is before it for
-# a name: o'brien@... would go to brien@..., somebody else)
+# (one may have an apostrophe, but the versions up to 0.5.0b3 sent an email
+# for o'brien@... to brien@..., somebody else: refused as long as one of
+# them can be put back)
 _LOCAL = re.compile(r"[A-Za-z0-9.!#$%&*+/=?^_`{|}~-]{1,64}")
 # What a copy brings along unseen, at either end or inside. (Not the joiners
 # U+200C and U+200D: Persian and Hindi are written with them, and a name
@@ -40,6 +37,23 @@ def seen(text: Any) -> str:
     """The text without what can't be seen in it, and without the spaces
     round it (a no-break space is one)."""
     return _UNSEEN.sub("", str(text or "")).strip()
+
+
+def _ascii(label: str) -> str:
+    """A part of a server's name as the internet has it (xn--...), by today's
+    rules, as browsers do. (By Python's own, older ones straße.example is
+    strasse.example: somebody else's.) "?": it can't be one."""
+    def even(text: str) -> str:
+        return unicodedata.normalize("NFKC", text)
+    # (letter by letter: a capital sigma is the same at a word's end)
+    label = even("".join(c.lower() for c in even(label.replace("\xad", ""))))
+    if label.isascii():
+        return label
+    if any(unicodedata.category(c)[0] not in "LMN" and c not in
+           "-\u200c\u200d\xb7\u30fb" for c in label) or label[0] == "-" \
+            or label[-1] == "-" or unicodedata.category(label[0])[0] == "M":
+        return "?"
+    return "xn--" + label.encode("punycode").decode("ascii")
 
 
 def host(name: Any) -> str:
@@ -57,12 +71,8 @@ def host(name: Any) -> str:
         except ValueError:
             return ""
     if not name.isascii():
-        # (by today's rules, as browsers do. By Python's own, older ones
-        # straße.example is strasse.example: somebody else's)
-        try:
-            name = idna.encode(name, uts46=True).decode("ascii")
-        except Exception:
-            return ""
+        name = ".".join(_ascii(x) for x in re.split(
+            "[.\u3002\uff0e\uff61]", name))
     parts = name.rstrip(".").split(".")
     if len(name) > 253 or name.endswith("..") or not all(
             _LABEL.fullmatch(p) for p in parts):
@@ -146,8 +156,7 @@ def link(text: Any) -> str:
 
 def email(text: Any) -> str:
     """An email address, also out of "Name <address>": one that can be sent
-    to. (Letters outside ASCII before the @: most mail servers can't, nor
-    Apprise.)"""
+    to. (Letters outside ASCII before the @: most mail servers can't.)"""
     text = seen(text)
     m = re.fullmatch(r"[^<>]*<([^<>]+)>", text)
     if m:
@@ -157,7 +166,7 @@ def email(text: Any) -> str:
     if not at or not _LOCAL.fullmatch(local) or local[0] == "." \
             or local[-1] == "." or ".." in local:
         return ""
-    # (Apprise takes one + with something on both sides of it)
+    # (one + with something on both sides of it: as _LOCAL's apostrophe)
     if "+" in local and not all(local.split("+")) or local.count("+") > 1:
         return ""
     name = host(name)

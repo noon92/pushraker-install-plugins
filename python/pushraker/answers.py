@@ -4,40 +4,33 @@
 
 """What a destination answers, never whole in memory.
 
-requests keeps a whole answer in memory before anyone looks at it. A wrong
-address (a camera's stream, a file) can answer with hundreds of megabytes,
-in Moonraker's own process on a printer. Here only the start of an answer
-is read, which is all any service needs: LIMIT.
+A wrong address (a camera's stream, a file) can answer with hundreds of
+megabytes, in Moonraker's own process on a printer. Here only the start of an
+answer is read, which is all any service needs: LIMIT (MOST for what isn't
+inside limited(): the settings page's own questions).
 
-limit(ap) does it for one Apprise object's services, Apprise's own and
-Pushraker's (ntfy.py, discord.py). requests has no setting for it, so
-its adapter's send() is wrapped once for the process; the wrap does
-something only in a thread that is inside a send of such a service. All
-else (Moonraker's own [notifier], which shares Apprise and requests) gets
-its answers as always."""
+limited() is what sending.py's senders are in; read() is where web.py gets
+its answers from."""
 
 from __future__ import annotations
 
-import base64
 import email.utils
-import functools
 import http.client
 import logging
 import re
 import socket
 import threading
 import time
+import zlib
 from contextlib import contextmanager
-from typing import Any, Iterator, Sequence
-from urllib.parse import urljoin, urlsplit
+from typing import (Any, Callable, Dict, Iterator, Optional, Sequence,
+                    Tuple)
+from urllib.parse import urljoin
 
-from requests.adapters import HTTPAdapter
-from requests.exceptions import ConnectionError as AnswerError
-from urllib3.connection import HTTPConnection
-
-from . import arrived, within
+from . import within
 
 LIMIT = 64 * 1024
+MOST = 4 * 1024 * 1024
 PIECE = 4096
 # An answer's text, at the very most: a server that sends a byte now and
 # then (an event stream's address) never runs into the read timeout, and
@@ -46,18 +39,55 @@ PIECE = 4096
 # sent (however long that takes: a picture over a slow connection)
 WITHIN = 30.
 # What a server that can't take it now may say with one of these: how long
-# to wait. Apprise doesn't pass it on, so it goes where its messages go
-# (component.AppriseLog), and wait_of() reads it there
+# to wait. It goes where the senders' messages go (component.SendLog), and
+# wait_of() reads it there
 WAIT_CODES = (408, 425, 429, 500, 502, 503, 504)
 WAIT_SAID = "Retry-After: "
+log = logging.getLogger("pushraker.send")   # (sending.LOG)
 _here = threading.local()
-_lock = threading.Lock()
 
 
-def _say_wait(answer: Any) -> None:
-    """The answer's Retry-After (seconds, or a date), as seconds."""
-    said = str(answer.headers.get("Retry-After") or "").strip()
-    if answer.status_code not in WAIT_CODES or not said:
+# The longest that one answer holds up its destination's later messages: a
+# server (or what stands before it) can say an hour
+WAIT_MOST = 120.
+# A web page: that of a hotspot that wants a login, or of whatever else is at
+# a wrong address
+_PAGE = re.compile(rb"<(?:!doctype\s+html|/?(?:html|head|body|title|meta|"
+                   rb"script|style|h1|center)\b)", re.I)
+_TAG = re.compile(rb"<[!/a-z]", re.I)
+
+
+def is_page(answer: Any) -> bool:
+    # (without the zeros of UTF-16)
+    text = (answer.content or b"").replace(b"\0", b"").lstrip(
+        b"\xef\xbb\xbf\xff\xfe \t\r\n")
+    if "text/html" in str(answer.headers.get("Content-Type") or "").lower():
+        return text[:1] not in (b"{", b"[") and bool(_TAG.search(text))
+    return text[:1] == b"<" and bool(_PAGE.search(text))
+
+
+def refused(answer: Any, failed: Callable[[Dict[str, Any]], Any]) -> str:
+    """Why a good answer (2xx) means that the message isn't there (a reason
+    of services.CAUSES); "": it is. Only a web page does, and a service that
+    says itself that it failed (failed: whether its JSON does). Whatever else
+    comes, an answer that is empty or that nobody knows, the message is there:
+    a proxy or a compatible server can have one of its own, and it would be
+    sent again and again."""
+    if answer.status_code == 204:       # (it has no answer to give)
+        return ""
+    if is_page(answer):
+        return "page"
+    try:
+        got = answer.json()
+    except ValueError:
+        return ""
+    return "odd" if isinstance(got, dict) and failed(got) else ""
+
+
+def say_wait(code: int, said: Any) -> None:
+    """A server's Retry-After (seconds, or a date), as seconds."""
+    said = str(said or "").strip()
+    if code not in WAIT_CODES or not said:
         return
     if not said.isdigit():
         try:
@@ -65,155 +95,142 @@ def _say_wait(answer: Any) -> None:
         except (TypeError, ValueError, OverflowError):
             return
         said = str(max(0, round(at - time.time())))
-    logging.getLogger("apprise").debug("%s%s", WAIT_SAID, said[:9])
+    log.debug("%s%s", WAIT_SAID, said[:9])
 
 
 def wait_of(messages: Sequence[str]) -> float:
-    """The seconds a failed send's server asked to wait; 0: it didn't."""
-    return max((float(m.group(1)) for m in (
+    """The seconds a failed send's server asked to wait, WAIT_MOST at most;
+    0: it didn't."""
+    return max((min(float(m.group(1)), WAIT_MOST) for m in (
         re.fullmatch(re.escape(WAIT_SAID) + r"(\d+)", x) for x in messages)
         if m), default=0.)
 
 
 @contextmanager
-def limited(stay: bool = False) -> Iterator[None]:
+def limited(stay: Any = False, seconds: Optional[float] = None
+            ) -> Iterator[None]:
     """Requests made by this thread meanwhile: their answers cut at
     LIMIT. stay: a message sent on to another address as a GET (http
-    to https) hasn't arrived there, whatever that answers."""
-    _wrap()
+    to https) hasn't arrived there, whatever that answers; or a function
+    (method, code, from where, to where) that says when. seconds: how long
+    all of it may take."""
     before = getattr(_here, "on", False), getattr(_here, "stay", False)
     _here.on, _here.stay = True, stay
     try:
-        yield
+        with within.whole(seconds):
+            yield
     finally:
         _here.on, _here.stay = before
 
 
-def limit(ap: Any) -> None:
-    """Every service of an Apprise object sends with its answers
-    limited (its send() runs in a thread of its own)."""
-    for service in ap:
-        # (a webhook may answer so once it has the message: Google's do)
-        service.send = _limited_send(service.send, str(getattr(
-            service, "service_name", "")).lower().startswith(
-                ("ntfy", "gotify")))
-
-
-def _limited_send(send: Any, stay: bool = False) -> Any:
-    @functools.wraps(send)
-    def run(*args: Any, **kwargs: Any) -> Any:
-        with limited(stay):
-            return send(*args, **kwargs)
-    return run
-
-
-def _wrap() -> None:
-    with _lock:
-        real = HTTPAdapter.send
-        if getattr(real, "pushraker", False):
-            return
-
-        @functools.wraps(real)
-        def send(self: Any, request: Any, *args: Any, **kwargs: Any) -> Any:
-            if not getattr(_here, "on", False):
-                return real(self, request, *args, **kwargs)
-            # (a message that arrived at an earlier attempt: not again)
-            key, answer = arrived.before(request)
-            if answer is not None:
-                return answer
-            # Not packed: a small answer could unpack into a huge one
-            request.headers["Accept-Encoding"] = "identity"
-            # (ntfy's buttons: a header can't have a name in Hebrew)
-            said = request.headers.get("X-Actions")
-            if isinstance(said, str) and not said.isascii():
-                request.headers["X-Actions"] = "=?UTF-8?B?%s?=" % \
-                    base64.b64encode(said.encode("utf-8")).decode("ascii")
-            answer = real(self, request, *args, **kwargs)
-            if getattr(_here, "stay", False) and (
-                    answer.status_code in (301, 302, 303)
-                    or _elsewhere(request, answer)):
-                answer.headers.pop("Location", None)
-            _say_wait(answer)
-            _cut(answer)
-            arrived.after(key, answer)
-            return answer
-        send.pushraker = True       # type: ignore[attr-defined]
-        HTTPAdapter.send = send     # type: ignore[method-assign]
-        begin = HTTPConnection.getresponse
-
-        @functools.wraps(begin)
-        def getresponse(self: Any, *args: Any, **kwargs: Any) -> Any:
-            if not getattr(_here, "on", False):
-                return begin(self, *args, **kwargs)
-            with within.Limit(WITHIN) as limit:
-                limit.on(self.sock)
-                try:
-                    answer = begin(self, *args, **kwargs)
-                except (OSError, http.client.HTTPException):
-                    if not limit.late:
-                        raise
-                if limit.late:
-                    # (as a server that says nothing at all; lines cut off
-                    # look like all there were)
-                    raise socket.timeout("timed out")
-                return answer
-        HTTPConnection.getresponse = getresponse    # type: ignore
-
-
-def _elsewhere(request: Any, answer: Any) -> bool:
-    """Sent on to another host with Gotify's token: it is in a header of its
-    own, which requests would take along (a login it takes off itself)."""
-    to = answer.headers.get("Location")
-    if not to or "X-Gotify-Key" not in request.headers:
+def stays(code: int, at: str, to: str, headers: Any,
+          method: str = "POST") -> bool:
+    """Whether an answer that points to another address is the last one: a
+    message that would go on as a GET (limited), or Gotify's token, which is
+    in a header of its own, to another server or without encryption (a login
+    is taken off by web.py)."""
+    stay = getattr(_here, "stay", False)
+    if stay and code in (301, 302, 303):
+        if not callable(stay):
+            return True
+        if stay(method, code, at, urljoin(at, to)):
+            return True
+    if "X-Gotify-Key" not in headers:
         return False
     try:
-        return urlsplit(urljoin(request.url, to)).hostname != \
-            urlsplit(request.url).hostname
+        return not within.same_server(at, urljoin(at, to))
     except ValueError:
         return True
 
 
-def _cut(answer: Any) -> None:
-    """Read the start of the answer, as requests would the whole of it,
-    for WITHIN at most: after that the send has failed."""
-    got = b""
-    late = False
-    until = time.monotonic() + WITHIN
+def read(line: Any, method: str, url: str) -> Any:
+    """The answer to what was sent (line: web._Line): its start, for WITHIN
+    at most, and before it its first lines as long; its first byte is waited
+    for as long as the caller's read timeout (a server may be thinking).
+    After that the send has failed.
+    Not one that has said 2xx: the message is there, whatever becomes of the
+    rest."""
+    from . import web
+    most = LIMIT if getattr(_here, "on", False) else MOST
+    sock = line.sock
+    raw = http.client.HTTPResponse(line, method=method)
+    line.begun()
     try:
-        for piece in _pieces(answer):
-            got += piece
-            if len(got) >= LIMIT:
-                break
-            late = time.monotonic() > until
-            if late:
-                break
+        with within.Limit(WITHIN) as limit:
+            limit.on(sock)
+            try:
+                raw.begin()
+            except (OSError, http.client.HTTPException):
+                if isinstance(raw.status, int) and 200 <= raw.status < 300:
+                    # (cut off among its headers)
+                    answer = web.Response(raw.status, url=url)
+                    answer.pushraker_part = True
+                    return answer
+                if not limit.late:
+                    raise
+                raise socket.timeout("timed out") from None
+            good = 200 <= raw.status < 300
+            if limit.late and not good:
+                # (as a server that says nothing at all; lines cut off look
+                # like all there were)
+                raise socket.timeout("timed out")
+            part = limit.late
+        say_wait(raw.status, raw.headers.get("Retry-After"))
+        got, cut = _start(sock, raw, most, good)
     finally:
-        # (cut off or failed: the connection isn't used again)
-        answer.raw.close()
-        answer.raw.release_conn()
-    if late:
-        raise AnswerError(f"no whole answer within {WITHIN:.0f} seconds")
-    answer._content = got[:LIMIT]
-    answer._content_consumed = True
+        raw.close()
+    answer = web.Response(raw.status, raw.headers, got[:most], url)
+    size = str(raw.headers.get("Content-Length") or "")
+    answer.pushraker_part = part or cut or method != "HEAD" and \
+        size.isdigit() and len(got) < min(int(size), most) and \
+        not raw.headers.get("Content-Encoding")
+    return answer
 
 
-def _pieces(answer: Any) -> Iterator[bytes]:
+def _start(sock: Any, raw: Any, most: int, good: bool) -> Tuple[bytes, bool]:
+    """(The first bytes of an answer, whether they stopped too early.) A
+    connection that ends there has said its number all the same: 413, and
+    hung up."""
+    got = bytearray()
+    until = time.monotonic() + WITHIN
+    late = False
+    # (one that says nothing more never gets to the next line here)
+    with within.Limit(WITHIN) as limit:
+        limit.on(sock)
+        try:
+            for piece in _unpacked(raw):
+                got += piece
+                late = limit.late or time.monotonic() > until
+                if late or len(got) >= most:
+                    break
+        except (OSError, http.client.HTTPException, zlib.error):
+            if good or not limit.late:
+                return bytes(got), True
+        late = late or limit.late
+    if late and not good:
+        raise ConnectionError(f"no whole answer within {WITHIN:.0f} seconds")
+    return bytes(got), late
+
+
+def _pieces(raw: Any) -> Iterator[bytes]:
     """The answer as it comes in: each piece what one read of the
-    connection brought, so that a slow answer is seen to be slow
-    (iter_content waits for a full PIECE, which a trickle fills in an
-    hour). Where the connection can't be read that way, or the answer
-    is packed all the same, iter_content."""
-    read1 = getattr(getattr(answer.raw, "_fp", None), "read1", None)
-    packed = str(answer.headers.get("Content-Encoding") or "identity")
-    if read1 is None or packed.lower() != "identity":
-        yield from answer.iter_content(PIECE)
+    connection brought, so that a slow answer is seen to be slow."""
+    while True:
+        piece = raw.read1(PIECE)
+        if not piece:
+            return
+        yield piece
+
+
+def _unpacked(raw: Any) -> Iterator[bytes]:
+    """One that came packed although it was asked not to: a little at a time,
+    as a small one can unpack into a huge one."""
+    if str(raw.headers.get("Content-Encoding") or "").strip().lower() not in (
+            "gzip", "x-gzip", "deflate"):
+        yield from _pieces(raw)
         return
-    try:
-        while True:
-            piece = read1(PIECE)
-            if not piece:
-                return
-            yield piece
-    except (OSError, http.client.HTTPException) as e:
-        # (as requests names what goes wrong while an answer is read)
-        raise AnswerError(e)
+    z = zlib.decompressobj(47)      # (gzip or deflate, by its first bytes)
+    for piece in _pieces(raw):
+        while piece:
+            yield z.decompress(piece, PIECE)
+            piece = z.unconsumed_tail

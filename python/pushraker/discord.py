@@ -2,8 +2,7 @@
 # SPDX-PackageHomePage: https://github.com/noon92/pushraker
 # SPDX-FileCopyrightText: Copyright (c) 2026 @noon92
 
-# Discord senders for pushraker, registered as Apprise plugins so
-# they get the same queues, retries and fallbacks as the other services:
+# Sends to Discord (sending.py), by two kinds of address:
 #
 #   discordwh://<webhook id>/<webhook token>?name=U1&ping=<mention>
 #       A server channel, through a channel webhook.
@@ -40,9 +39,7 @@ import re
 import threading
 from typing import Any, Dict, List, Optional, Tuple
 
-import requests
-
-from . import compat, i18n, services
+from . import answers, i18n, sending, services, web
 
 API = "https://discord.com/api/v10"
 USER_AGENT = ("DiscordBot (https://github.com/paxx12-snapmaker-u1/"
@@ -57,7 +54,7 @@ PRIORITY_COLOURS = {"max": 0xB02626, "high": 0xB02626,
 TITLE_MAX = 256
 TEXT_MAX = 4096
 # Error codes: https://discord.com/developers/docs/topics/opcodes-and-status-codes
-CANNOT_DM = 50007
+CANNOT_DM = (50007, 50278)     # (refused; no server in common)
 UNKNOWN_WEBHOOK = 10015
 NEEDS_THREAD = 220001
 SUPPRESS_NOTIFICATIONS = 1 << 12
@@ -76,7 +73,7 @@ CARD_STATES = {
 _dm_channels: Dict[Tuple[str, str], str] = {}
 # The status card of the message this thread is sending (carry_card)
 _sending = threading.local()
-log = logging.getLogger("apprise")
+log = logging.getLogger(sending.LOG)
 
 
 def escape(text: str) -> str:
@@ -108,18 +105,7 @@ def with_links(text: str, links: str) -> str:
     return cut.rstrip() + "…" + tail
 
 
-def _why(e: Exception) -> str:
-    """A failed request, without its URL: requests puts the URL (which
-    holds the webhook token) in the exception's text, so only the kind of
-    failure is logged."""
-    if isinstance(e, requests.Timeout):
-        return "timed out"
-    if isinstance(e, requests.ConnectionError):
-        return "connection failed"
-    return type(e).__name__
-
-
-def _error(r: requests.Response) -> Tuple[int, str]:
+def _error(r: web.Response) -> Tuple[int, str]:
     try:
         data = r.json()
         code = int(data.get("code") or 0)
@@ -131,19 +117,28 @@ def _error(r: requests.Response) -> Tuple[int, str]:
         return 0, ""
 
 
+def _failed(got: Dict[str, Any]) -> bool:
+    """Discord's error object (a message has an id)."""
+    return "id" not in got and bool(
+        isinstance(got.get("code"), int) and got["code"] or got.get("errors"))
+
+
+def _id(r: web.Response) -> str:
+    try:
+        got = r.json()
+    except ValueError:
+        return ""
+    return str(got.get("id") or "") if isinstance(got, dict) else ""
+
+
 def _post(url: str, headers: Dict[str, str], payload: Dict[str, Any],
-          attach: Any) -> requests.Response:
+          attach: Any) -> web.Response:
     """Post a message, with the first attachment shown inside the embed
     (a picture) or under it (a file)."""
-    path = None
-    for a in attach or []:
-        path = a.path if hasattr(a, "path") else str(a)
-        if path and os.path.exists(path):
-            break
-        path = None
+    path = sending.picture(attach)
     headers = dict(headers, **{"User-Agent": USER_AGENT})
     if not path:
-        return requests.post(url, headers=headers, json=payload,
+        return web.post(url, headers=headers, json=payload,
                              timeout=TIMEOUT)
     ext = os.path.splitext(path)[1].lower()
     if ext in (".json", ".txt"):
@@ -154,15 +149,15 @@ def _post(url: str, headers: Dict[str, str], payload: Dict[str, Any],
         payload["embeds"][0]["image"] = {"url": f"attachment://{name}"}
     payload["attachments"] = [{"id": 0, "filename": name}]
     with open(path, "rb") as f:
-        return requests.post(
+        return web.post(
             url, headers=headers, timeout=TIMEOUT,
             data={"payload_json": json.dumps(payload)},
             files={"files[0]": (name, f, mime)})
 
 
 def carry_card(ap: Any, card: Optional[Dict[str, Any]]) -> None:
-    """The status card (None: none) of the next message these Apprise
-    services send. Each has its own: found by the message's title, two
+    """The status card (None: none) of the next message these services
+    send. Each has its own: found by the message's title, two
     printers' messages of one title sent at once had one card between
     them."""
     try:
@@ -324,14 +319,13 @@ def mention(value: str) -> str:
     return f"<@{v}>" if v else ""
 
 
-# Older Apprise takes custom schema names of 2 to 9 characters only
-# (the Creality Hi has 1.2.0)
-@compat.sender("discordwh", "Discord channel")
+# (discord: written by hand in moonraker.conf)
+@sending.sender("discordwh", "discord", stay=True)
 def send_webhook(body: str, title: str, notify_type: Any, attach: Any,
-                 meta: Dict[str, Any], *args: Any, **kwargs: Any) -> bool:
-    hook_id = meta.get("host") or ""
-    token = (meta.get("fullpath") or meta.get("path") or "").strip("/")
-    qsd = meta.get("qsd") or {}
+                 meta: Dict[str, Any]) -> bool:
+    hook_id = meta["host"]
+    token = meta["fullpath"].strip("/")
+    qsd = meta["qsd"]
     payload = _payload(body, title, notify_type, qsd,
                        mention(qsd.get("ping", "")))
     # (Discord refuses the whole message for a name with one of these in it:
@@ -343,16 +337,20 @@ def send_webhook(body: str, title: str, notify_type: Any, attach: Any,
         r = _post(f"{API}/webhooks/{hook_id}/{token}?wait=true"
                   + (f"&thread_id={thread}" if thread else ""), {},
                   payload, attach)
-    except requests.RequestException as e:
-        log.warning("Discord: could not connect (%s)", _why(e))
+    except web.RequestException as e:
+        log.warning("Discord: %s", sending.why(e))
         return False
-    if r.status_code in (200, 204):
-        return True
+    if 200 <= r.status_code < 300:
+        no = answers.refused(r, _failed)
+        if no:
+            log.warning("Discord: %s", services.cause(no))
+        return not no
     code, msg = _error(r)
     if code == UNKNOWN_WEBHOOK or r.status_code == 401:
         log.warning("Discord: the webhook no longer exists or the URL is "
                     "wrong; copy it again from the channel's Integrations "
                     "settings (error=%d)", r.status_code)
+        log.warning("Discord: %s", services.cause("webhook"))
     else:
         log.warning("Discord: error=%d: %s", r.status_code,
                     services.cause("thread")
@@ -363,11 +361,11 @@ def send_webhook(body: str, title: str, notify_type: Any, attach: Any,
 def bot_info(token: str) -> Tuple[Optional[Dict[str, Any]], str]:
     """The bot's application (id, owner), or (None, reason)."""
     try:
-        r = requests.get(f"{API}/applications/@me", timeout=TIMEOUT,
+        r = web.get(f"{API}/applications/@me", timeout=TIMEOUT,
                          headers={"Authorization": f"Bot {token}",
                                   "User-Agent": USER_AGENT})
-    except requests.RequestException as e:
-        return None, i18n.t("srv.set.discord.lost", why=_why(e))
+    except web.RequestException as e:
+        return None, i18n.t("srv.set.discord.lost", why=sending.why(e))
     if r.status_code == 401:
         return None, i18n.t("srv.set.discord.refused")
     if r.status_code != 200:
@@ -393,11 +391,11 @@ def owner_id(app: Dict[str, Any]) -> str:
 def bot_servers(token: str) -> Optional[int]:
     """How many servers the bot is in (None if unknown)."""
     try:
-        r = requests.get(f"{API}/users/@me/guilds", timeout=TIMEOUT,
+        r = web.get(f"{API}/users/@me/guilds", timeout=TIMEOUT,
                          headers={"Authorization": f"Bot {token}",
                                   "User-Agent": USER_AGENT})
         return len(r.json()) if r.status_code == 200 else None
-    except (requests.RequestException, ValueError, TypeError):
+    except (web.RequestException, ValueError, TypeError):
         return None
 
 
@@ -406,47 +404,63 @@ def invite_url(app_id: str) -> str:
             "&scope=bot&permissions=0")
 
 
-@compat.sender("discorddm", "Discord DM")
+def _no_dm(token: str, status: int) -> None:
+    app, _ = bot_info(token)
+    how = (f" Add the bot to a server you are in: {invite_url(app['id'])}"
+           if app else "")
+    log.warning("Discord: the bot can't message this user. Discord only "
+                "allows it when they and the bot share a server, and their "
+                "Privacy settings allow DMs from members of that server.%s "
+                "(error=%d)", how, status)
+    log.warning("Discord: %s", services.cause("dm"))
+
+
+@sending.sender("discorddm", stay=True)
 def send_dm(body: str, title: str, notify_type: Any, attach: Any,
-            meta: Dict[str, Any], *args: Any, **kwargs: Any) -> bool:
-    token = meta.get("user") or ""
-    user_id = meta.get("host") or ""
+            meta: Dict[str, Any]) -> bool:
+    token = meta["user"]
+    user_id = meta["host"]
     auth = {"Authorization": f"Bot {token}"}
     try:
         channel = _dm_channels.get((token, user_id))
         if channel is None:
-            r = requests.post(f"{API}/users/@me/channels", timeout=TIMEOUT,
+            r = web.post(f"{API}/users/@me/channels", timeout=TIMEOUT,
+                         harmless=True,
                               headers=dict(auth, **{"User-Agent": USER_AGENT}),
                               json={"recipient_id": user_id})
-            if r.status_code != 200:
+            if not 200 <= r.status_code < 300:
                 code, msg = _error(r)
                 if r.status_code == 401:
                     log.warning("Discord: the bot token is wrong or was "
                                 "reset; copy a new one from the Developer "
                                 "Portal (Bot > Reset Token) (error=401)")
+                elif code in CANNOT_DM:
+                    _no_dm(token, r.status_code)
                 else:
                     log.warning("Discord: could not open the DM: error=%d, %s",
                                 r.status_code, msg or "error")
                 return False
-            channel = str(r.json()["id"])
+            # (nothing was sent yet, and without it nothing can be)
+            channel = _id(r)
+            if not channel:
+                log.warning("Discord: %s", services.cause(
+                    answers.refused(r, _failed) or "odd"))
+                return False
             _dm_channels[(token, user_id)] = channel
         r = _post(f"{API}/channels/{channel}/messages", auth,
-                  _payload(body, title, notify_type, meta.get("qsd") or {}),
+                  _payload(body, title, notify_type, meta["qsd"]),
                   attach)
-    except (requests.RequestException, KeyError, ValueError) as e:
-        log.warning("Discord: could not send (%s)", _why(e))
+    except (web.RequestException, KeyError, ValueError) as e:
+        log.warning("Discord: %s", sending.why(e))
         return False
-    if r.status_code == 200:
-        return True
+    if 200 <= r.status_code < 300:
+        no = answers.refused(r, _failed)
+        if no:
+            log.warning("Discord: %s", services.cause(no))
+        return not no
     code, msg = _error(r)
-    if code == CANNOT_DM:
-        app, _ = bot_info(token)
-        how = (f" Add the bot to a server you are in: "
-               f"{invite_url(app['id'])}" if app else "")
-        log.warning("Discord: the bot can't message you. Discord only "
-                    "allows it when you and the bot share a server, and "
-                    "your Privacy settings allow DMs from members of that "
-                    "server.%s (error=%d)", how, r.status_code)
+    if code in CANNOT_DM:
+        _no_dm(token, r.status_code)
     else:
         log.warning("Discord: error=%d, %s", r.status_code, msg or "error")
     return False

@@ -20,14 +20,13 @@ from __future__ import annotations
 import contextlib
 import re
 import socket
-import ssl
 import struct
 import time
 import uuid
 from typing import Any, List, Optional, Tuple
 from urllib.parse import urlsplit
 
-from . import addresses
+from . import addresses, arrived, within
 
 PORTS = {"mqtt": 1883, "mqtts": 8883}
 SCHEMES = {"mqtt": "mqtt", "tcp": "mqtt", "mqtts": "mqtts", "ssl": "mqtts"}
@@ -36,6 +35,8 @@ ANSWER_TIMEOUT = 20.
 MAX_ANSWER = 1024           # a broker's answers are a few bytes
 MAX_ANSWERS = 50
 PICTURE_MAX = 8 * 1024 * 1024
+# More than this Mosquitto refuses, from 2.1 on, unless it is told otherwise
+PACKET_USUAL = 1_900_000
 TOPIC_MAX = 200             # bytes: a letter of another script is 2 to 4
 
 
@@ -145,17 +146,18 @@ def _connect(sock: Any, user: str, password: str) -> None:
 
 
 def send(server: str, user: str, password: str,
-         messages: List[Tuple[str, bytes]]) -> None:
+         messages: List[Tuple[str, bytes]], verify: bool = True) -> None:
     """All of them, in order; returns when the broker has each. Raises
     Refused, or an OSError."""
     at = urlsplit(server)
     host = at.hostname or ""
-    sock: Any = socket.create_connection(
+    sock: Any = within.connection(
         (host, at.port or PORTS.get(at.scheme, 1883)), CONNECT_TIMEOUT)
     try:
         if at.scheme == "mqtts":
             sock.settimeout(CONNECT_TIMEOUT)
-            sock = ssl.create_default_context().wrap_socket(
+            from . import web
+            sock = web.context(verify).wrap_socket(
                 sock, server_hostname=host)
         try:
             _connect(sock, user, password)
@@ -169,14 +171,18 @@ def send(server: str, user: str, password: str,
                                  + payload))
             waiting.add(n)
         until = time.monotonic() + ANSWER_TIMEOUT
-        for _ in range(MAX_ANSWERS):
-            if not waiting:
-                break
-            kind, said = _read(sock, until)
-            if kind == 4 and len(said) >= 2:
-                waiting.discard(struct.unpack("!H", said[:2])[0])
-        if waiting:
-            raise Refused("odd")
+        try:
+            for _ in range(MAX_ANSWERS):
+                if not waiting:
+                    break
+                kind, said = _read(sock, until)
+                if kind == 4 and len(said) >= 2:
+                    waiting.discard(struct.unpack("!H", said[:2])[0])
+            if waiting:
+                raise Refused("odd")
+        except (OSError, Refused):
+            arrived.no_answer()
+            raise
         # (the broker has it all: gone before the goodbye, it still has)
         with contextlib.suppress(OSError):
             sock.sendall(_packet(0xE0, b""))

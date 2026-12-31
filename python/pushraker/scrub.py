@@ -12,8 +12,8 @@ a value **looks like**, not only by what it's labelled:
 - IP addresses (v4 and v6) and MAC addresses; other colon-separated hex
   ids (NFC tags, Bluetooth).
 - E-mail addresses.
-- Phone numbers: "+972 54-123-4567", "(555) 123-4567", "054-1234567",
-  "0541234567", "tel:+1555...", in other scripts' digits too. Dates, times,
+- Phone numbers: "+1 555-010-4567", "(555) 123-4567", "014-1234567",
+  "0123456789", "tel:+1555...", in other scripts' digits too. Dates, times,
   decimals and number grids (a bed mesh) are left alone.
 - Card numbers (13 to 19 digits that pass the Luhn check) and IBANs.
 - Passwords, tokens and keys: a value whose name says so (key = value,
@@ -209,8 +209,10 @@ _SECRET_WORDS = (r"(?:pass|password|passwd|passphrase|token|tokens|secret|"
                  r"device_id|deviceid|dev_id|printer_id|user_name|mqtt_user|"
                  r"http_user|printhost_user|latitude|longitude|"
                  r"bind_dn|base_dn|ldap_host|allowed_users|notify_groups|"
-                 r"service_channel)")
+                 r"service_channel|service_extra|service_user)")
 _WORDSET = set(_SECRET_WORDS[3:-1].split("|"))
+# "email", but nothing private: how it is sent (support needs them)
+_EMAIL_OPEN = ("email_port", "email_security", "email_check_certificate")
 # ...and the ones whose value is a secret whatever it looks like
 _STRONGSET = frozenset((
     "pass", "password", "passwd", "passphrase", "passcode", "pw", "pwd",
@@ -238,6 +240,8 @@ def _kind(name: str) -> str:
     millions of times: remembered.)"""
     # ("accessToken", "clientSecret": as access_token, client_secret)
     name = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", name.strip("_.-"))
+    if name.endswith(_EMAIL_OPEN):
+        return ""
     parts = [p.rstrip("0123456789") or p
              for p in re.split(r"[_.-]", name.lower())]
     if not all(parts) or parts[-1] == "pin":
@@ -439,9 +443,16 @@ _PAGES_PATH = re.compile(r"/(?:docs|developers|kb|wiki|en|static)(?:/|$)")
 # Endings of names that are addresses on the internet or at home, where
 # no "://" says so
 _ENDS = (r"(?:com|net|org|io|sh|dev|app|me|ai|co|cloud|link|info|biz|xyz|"
-         r"site|online|space|tech|house|home|lan|local|direct|page|run|eu|"
-         r"uk|de|fr|nl|it|es|pl|cz|at|ch|be|se|dk|fi|ie|pt|gr|ru|ua|il|us|"
-         r"ca|mx|br|ar|au|nz|jp|cn|kr|tr|za|example)")
+         r"site|online|space|tech|house|home|lan|local|direct|page|run|"
+         # (every country's, but for md, mm, mo, ps, py, rs and so: the end
+         # of a file's name or a unit, "gcode_macro.py/12", "5.mm/s")
+         r"example|a[cdefgilmoqrstuwxz]|b[abdefghijmnorstwyz]|"
+         r"c[acdfghiklmnoruvwxyz]|d[ejkmoz]|e[ceghrstu]|f[ijkmor]|"
+         r"g[abdefghilmnpqrstuwy]|h[kmnrtu]|i[delmnoqrst]|j[emop]|"
+         r"k[eghmnrwyz]|l[abcikrstuvy]|m[aceghklnpqrstuvwxyz]|"
+         r"n[acefgilopruz]|om|p[aefghklmnrtw]|qa|r[eouw]|"
+         r"s[abcdegijklmnrstuvxyz]|t[cdfghjklmnortvwz]|u[agksyz]|"
+         r"v[aceginu]|w[fs]|y[et]|z[amw])")
 _END = re.compile(_ENDS)
 # (a quick look for one, then all of it. Its host may be out already)
 _BARE_HINT = re.compile(r"(?i)(?:\." + _ENDS + r"|\.\d{1,3}|localhost|"
@@ -464,8 +475,8 @@ _FILE_ENDS = frozenset((
     "avi mkv db sqlite bin hex elf uf img iso pot po mo").split())
 _HOME_ENDS = frozenset(("local", "lan", "home", "internal", "intranet",
                         "localdomain", "arpa", "localhost"))
-# A name with spaces ("C:\Users\Robin Smith\") only up to a next folder;
-# "\\\\" and "\\u05e8" as JSON writes them
+# A name with spaces ("C:\Users\Steve Example\") only up to a next folder;
+# "\\\\" and "\\u0448" as JSON writes them
 HOME_USER = re.compile(r"(?i)(/home/|/Users/|(?<![\w/.])/(?:run/)?media/|"
                        r"\\{1,4}Users\\{1,4})"
                        r"((?:[^/\\\s\"']|\\u[0-9a-f]{4})+"
@@ -1452,7 +1463,7 @@ _SERIAL_SAID = re.compile(
 # G-code that gives a board the Wi-Fi's name and password, or a password
 _WIFI_GCODE = re.compile(r"(?<![A-Za-z0-9])(M(?:58[789]|551))[ \t]+"
                          r"(?:(?!\\n)[^\n])+")
-# "User robin logged in" (Moonraker's log)
+# "User steve logged in" (Moonraker's log)
 _USER_DID = re.compile(r"((?<![A-Za-z])[Uu]ser (['\"]?))([^\s'\"]{2,64})"
                        r"(?=\2 (?:successfully )?(?i:logged|created|deleted|"
                        r"registered|authenticated|unauthorized)\b)")
@@ -1614,7 +1625,7 @@ def _ascii_phone(m: "re.Match[str]") -> str:
 
 def _phones(row: str) -> str:
     """A row of digits: a phone number, or one with other numbers beside
-    it ("054-1234567 12")."""
+    it ("014-1234567 12")."""
     if looks_like_phone(row):
         return "<phone>"
     if " " not in row or not ("-" in row or "(" in row or "+" in row
@@ -1948,7 +1959,7 @@ def _scrub_str(v: str, keep: Iterable[str], plan: Any = ()) -> str:
     if plan:
         v = _without(v, plan)
     if _PLAIN.fullmatch(v):
-        # (said in so few words: "pw hunter", "SSID Levi")
+        # (said in so few words: "pw hunter", "SSID Lane")
         return v if " " not in v or not (
             _WORD.search(v.lower()) or _FEW_WORDS.match(v)) else \
             _scrub_short(v, keep)
@@ -2086,7 +2097,7 @@ def scrub_name(name: str, literals: Iterable[str] = (),
         stem, ext = os.path.splitext(piece)
         if not re.fullmatch(r"\.[A-Za-z0-9]{1,12}", ext):
             stem, ext = piece, ""
-        # (whole first: "robin@example.net")
+        # (whole first: "steve@example.net")
         got = scrub_text(scrub_text(stem, literals) + ext, literals)
         # (< and > can't be in a file's name on Windows)
         got = re.sub(r"[<>:\"|?*\x00-\x1f]", "_", got.replace(
@@ -2431,7 +2442,7 @@ def channel_pieces(channel: str) -> List[str]:
         if "://" in x:
             out += address_pieces(x)
             continue
-        bare = x.lstrip("#@!")
+        bare = x.lstrip("#@!+")
         if bare.lower().startswith("notify."):
             bare = bare[7:]
         name, _, server = bare.partition(":")
@@ -2452,7 +2463,7 @@ def _matrix_servers(settings: Dict[str, Any]) -> List[str]:
                                urllib.parse.unquote(str(x or ""))):
             out.add(room)
     for d in settings.get("destinations") or []:
-        # ("Other": an Apprise address of Matrix's)
+        # (0.5.0b3's "Other": any address of Apprise's, here Matrix's)
         other = re.match(r"(?i)matrixs?://(.+)", str(d.get("secret") or ""),
                          re.S)
         if d.get("type") != "matrix" and not other:
@@ -2524,11 +2535,21 @@ def settings_literals(settings: object) -> List[str]:
                     "service_user"):
             add(d.get(key), 5)
         pieces(channel_pieces(str(d.get("service_channel") or "")))
+        # (SMS: a second key can be among a provider's own fields)
+        for x in str(d.get("service_extra") or "").split(";"):
+            whole = x.partition("=")[2].strip().strip('"')
+            for word in re.split(r"[,\s]+", whole):
+                if word.lower() != "false":     # (every "false" would go)
+                    add(word, 5)
+            if len(whole) >= 5 and " " in whole:
+                found.add(whole)
+        host(d.get("service_balance"))
+        pieces(address_pieces(str(d.get("service_balance") or "")))
         if "." in str(d.get("email_host") or ""):
             add(d.get("email_host"))
         for key in ("secret", "email_password", "webhook_url"):
             add(d.get(key), 6)
-            # ("Other": an Apprise address, whole in the secret)
+            # (0.5.0b3's "Other": an address of Apprise's, whole in it)
             pieces(address_pieces(str(d.get(key) or "")))
             whole = str(d.get(key) or "").strip()
             if len(whole) >= 6 and re.search(r"[,\s]", whole):

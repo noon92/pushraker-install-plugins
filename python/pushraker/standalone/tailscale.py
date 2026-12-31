@@ -9,7 +9,7 @@ the printer and no proxy.
 The computer is a Tailscale subnet router for each printer's address
 alone, as a 4via6 route (https://tailscale.com/kb/1201/4via6-subnets): a
 site number of the user's choosing gives every printer an IPv6 address
-of its own, and MagicDNS a name, `192-168-0-215-via-7`. Another network
+of its own, and MagicDNS a name, `192-0-2-51-via-7`. Another network
 with the same addresses (a friend's Wi-Fi) never collides with it.
 
 Pushraker works out the routes and names itself (via6, via_name), and,
@@ -29,9 +29,7 @@ import os
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
-import aiohttp
-
-from .. import i18n
+from .. import i18n, webclient
 
 SOCKET = os.environ.get("PUSHRAKER_TAILSCALE_SOCKET",
                         "/var/run/tailscale/tailscaled.sock")
@@ -152,19 +150,17 @@ class LocalAPI:
 
     async def _call(self, method: str, path: str,
                     body: Optional[Dict[str, Any]] = None) -> Any:
-        conn = aiohttp.UnixConnector(path=self.path)
-        async with aiohttp.ClientSession(
-                connector=conn,
-                timeout=aiohttp.ClientTimeout(total=TIMEOUT)) as s:
-            async with s.request(
-                    method, "http://local-tailscaled.sock/localapi/v0/" + path,
-                    data=None if body is None else json.dumps(body),
-                    headers={"Content-Type": "application/json"}) as r:
-                text = await r.text()
-                if r.status >= 400:
-                    raise RuntimeError(f"Tailscale: {r.status} "
-                                       f"{text.strip()[:200]}")
-                return json.loads(text) if text.strip() else None
+        s = webclient.ClientSession(unix=self.path)
+        async with s.request(
+                method, "http://local-tailscaled.sock/localapi/v0/" + path,
+                data=None if body is None else json.dumps(body),
+                headers={"Content-Type": "application/json"},
+                timeout=webclient.ClientTimeout(total=TIMEOUT)) as r:
+            text = await r.text()
+            if r.status >= 400:
+                raise RuntimeError(f"Tailscale: {r.status} "
+                                   f"{text.strip()[:200]}")
+            return json.loads(text) if text.strip() else None
 
     async def status(self) -> Dict[str, Any]:
         d = await self._call("GET", "status?peers=false") or {}

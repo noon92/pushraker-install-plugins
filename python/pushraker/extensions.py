@@ -40,7 +40,6 @@ import re
 import shutil
 import subprocess
 import sys
-import tarfile
 import tempfile
 import threading
 import time
@@ -954,7 +953,6 @@ class Registry:
                lines: List[str]) -> Tuple[str, bytes]:
         """The manifest's build for this computer, downloaded from its
         release and checked: ("bin/<program>", its bytes)."""
-        import gzip
         key = build_key()
         b = (entry.get("builds") or {}).get(key)
         name = str(entry.get("name") or ext_id)
@@ -1192,8 +1190,9 @@ class Registry:
         for req in man.get("standalone_requires") or []:
             spec, name = str(req.get("pip") or ""), \
                 str(req.get("import") or "")
-            if not spec or not name or \
-                    importlib.util.find_spec(name) is not None:
+            here = importlib.util.find_spec(name) if name else None
+            if not spec or not name or here is not None and not getattr(
+                    here.loader, "stand_in", False):
                 continue
             if not force and time.time() < self._req_retry.get(spec, 0):
                 continue
@@ -2161,6 +2160,7 @@ def _safe_extract(blob: bytes, dest: str) -> None:
     """A repository's tarball, files and folders only, nothing outside
     `dest` (no links, no absolute or ../ paths)."""
     total = count = 0
+    import tarfile      # (its first use: a printer is short on memory)
     with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as tar:
         # One at a time: the whole list first would be read (and held)
         # before any limit was checked

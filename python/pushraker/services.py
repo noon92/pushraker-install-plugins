@@ -2,23 +2,16 @@
 # SPDX-PackageHomePage: https://github.com/noon92/pushraker
 # SPDX-FileCopyrightText: Copyright (c) 2026 @noon92
 
-"""Slack, Matrix, Signal, Home Assistant, Bark and MQTT, and any other service
-by its Apprise address.
+"""Slack, Matrix, Signal, Home Assistant, Bark, MQTT and SMS.
 
 This file has their settings, addresses and texts; servicesend.py sends.
-(It is imported with settings.py, before Apprise is: nothing here may load
-Apprise at import.)
-
-The five are sent by Pushraker, not by Apprise's own services of those
-names: Apprise 1.2.0 (the Creality Hi's) sends Slack pictures in a way
-Slack has switched off, has neither threads nor links for most of them,
-and says little about why a send failed. They are one Apprise sender (as
-ntfy.py and discord.py are), so the queues, retries and pictures are the
-same as everywhere:
+They are one sender (sending.py), so the queues, retries and pictures are
+the same as everywhere:
 
   psvc://<server[:port]>/<type>?at=<server's address>&key=<token>
       &to=<channel>&who=<account>&mention=<who>&prio=<priority>
       &group=<printer>&btn=<JSON [[title, address], ...]>
+      &names=<JSON: SMS, its provider's field names>
 
 Every service has the same few settings (settings.DEST_DEFAULTS):
 service_server, service_user, service_channel (each printer's),
@@ -28,9 +21,6 @@ their form from.
 A channel can be a link to a message, where the service has threads: the
 notifications are then answers in that message's thread.
 
-"Other (Apprise address)" is Apprise's own sending; check_address() says
-why an address can't be used, without loading services it doesn't need.
-
 This file may be distributed under the terms of the GNU GPLv3 license."""
 
 from __future__ import annotations
@@ -38,45 +28,56 @@ from __future__ import annotations
 import functools
 import html
 import json
-import logging
 import re
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import quote, unquote, urlparse
 
-from . import addresses, applite, i18n, mqtt
+from . import addresses, i18n, mqtt
 
 SCHEMA = "psvc"
-OTHER = "apprise"
-log = logging.getLogger("apprise")
 
 # In the order of the page's list
-TYPES = ("slack", "matrix", "signal", "homeassistant", "bark", "mqtt")
+TYPES = ("slack", "matrix", "signal", "homeassistant", "bark", "mqtt", "sms")
 LABELS = {"slack": "Slack", "matrix": "Matrix", "signal": "Signal",
           "homeassistant": "Home Assistant", "bark": "Bark",
-          "mqtt": "MQTT", OTHER: "Apprise"}
+          "mqtt": "MQTT", "sms": "SMS"}
 # Those with a server of the user's own, and the ones that have a public
 # one (used when the field is left empty)
-SERVERS = ("matrix", "signal", "homeassistant", "bark", "mqtt")
+SERVERS = ("matrix", "signal", "homeassistant", "bark", "mqtt", "sms")
 PUBLIC = {"bark": "https://api.day.app", "slack": "https://slack.com"}
 # Each printer's own channel, always needed
-CHANNELS = ("slack", "matrix", "signal", "homeassistant", "mqtt")
+CHANNELS = ("slack", "matrix", "signal", "homeassistant", "mqtt", "sms")
 USERS = ("signal",)             # an account beside the secret
 MENTIONS = ("slack",)
-SECRETS = tuple(t for t in TYPES if t != "signal") + (OTHER,)
+SECRETS = tuple(t for t in TYPES if t != "signal")
 # A broker at home often needs neither
 OPEN = ("mqtt",)
 # The links go in the text; the others have buttons (Home Assistant), one
-# address to open (Bark), or are data (MQTT)
+# address to open (Bark), are data (MQTT), or have none: an SMS is paid by
+# its length
 TEXT_LINKS = tuple(t for t in TYPES if t not in (
-    "homeassistant", "bark", "mqtt")) + (OTHER,)
+    "homeassistant", "bark", "mqtt", "sms"))
 # Texts longer than this are cut: (counted in characters?, limit)
 LIMITS = {
     "slack": (True, 3500),          # Slack advises 4000
-    "matrix": (True, 12000),        # an event is 64 KB, the text in it twice
+    "matrix": (False, 10000),       # an event is 64 KB, the text in it twice
     "signal": (False, 2000),        # one message
     "homeassistant": (False, 2500),  # Apple's 4 KB for all of it
     "bark": (False, 2500),
-    "mqtt": (True, 4000)}
+    "mqtt": (True, 4000),
+    "sms": (True, 1000)}            # (servicesend._sms_fit cuts it)
+# SMS: every provider takes the same four things in one flat request, under
+# names of its own. (setting, what it names)
+SMS_NAMES = (("service_key_name", "key"), ("service_sender_name", "who"),
+             ("service_to_name", "to"), ("service_text_name", "text"))
+SMS_FORMATS = ("json", "form")
+# How many SMSs one message may take: each is paid for
+SMS_PARTS = ("1", "2", "3", "4", "5")
+SMS_PARTS_DEFAULT = "2"
+SMS_FIELDS = tuple(f for f, _ in SMS_NAMES) + (
+    "service_format", "service_parts", "service_extra", "service_balance",
+    "service_check_certificate")
+RX_SMS_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}")
 
 RX_SECRET = {
     "slack": re.compile(r"xox[bp]-[A-Za-z0-9-]{10,250}"),
@@ -85,6 +86,7 @@ RX_SECRET = {
     "bark": re.compile(r"[A-Za-z0-9_-]{4,64}")}
 RX_PHONE = re.compile(r"\+[0-9]{6,15}")
 RX_USER = {"signal": RX_PHONE}
+RX_SMS_TO = re.compile(r"\+[1-9][0-9]{6,14}")     # (with its country code)
 RX_LOGIN = re.compile(r"[^\x00-\x1f\x7f]{0,500}")
 # (U and W: a person, who gets it as a direct message)
 RX_SLACK_ID = re.compile(r"[CGDUW][A-Z0-9]{6,20}")
@@ -117,8 +119,18 @@ CAUSES = {
     "expired": "srv.svc.why.expired",
     "address": "srv.svc.why.address",
     "thread": "srv.svc.why.thread",
+    "dm": "srv.svc.why.dm",
+    "webhook": "srv.svc.why.webhook",
     "login": "srv.svc.why.login",
     "certificate": "srv.svc.why.certificate",
+    "mail_certificate": "srv.svc.why.mail_certificate",
+    "cert_early": "srv.svc.why.cert_early",
+    "cert_expired": "srv.svc.why.cert_expired",
+    "cert_name": "srv.svc.why.cert_name",
+    "cert_own": "srv.svc.why.cert_own",
+    "mail_login": "srv.svc.why.mail_login",
+    "mail_letters": "srv.svc.why.mail_letters",
+    "mail_starttls": "srv.svc.why.mail_starttls",
     "scope": "srv.svc.why.scope",
     "channel": "srv.svc.why.channel",
     "join": "srv.svc.why.join",
@@ -128,14 +140,49 @@ CAUSES = {
     "action": "srv.svc.why.action",
     "device": "srv.svc.why.device",
     "busy": "srv.svc.why.busy",
+    "sms_refused": "srv.svc.why.sms_refused",
     "large": "srv.svc.why.large",
     "moved": "srv.svc.why.moved",
-    "odd": "srv.svc.why.odd"}
+    "odd": "srv.svc.why.odd",
+    "page": "srv.svc.why.page"}
 # Those that waiting doesn't put right: not tried again
-FINAL = frozenset(("token", "expired", "address", "thread", "login",
-                   "certificate", "scope", "channel", "join", "invite",
-                   "number", "recipient", "action", "device", "moved"))
+FINAL = frozenset(("token", "expired", "address", "thread", "dm",
+                   "webhook", "login",
+                   "certificate", "mail_certificate", "mail_login",
+                   "mail_letters", "mail_starttls", "scope", "channel",
+                   "join", "invite", "number", "recipient", "action",
+                   "device", "moved"))
+
+
+# What OpenSSL says of a certificate that may be fine a moment later: not
+# valid yet or no more (a printer without a battery for its clock starts in
+# 1970, until it has the time from the internet), or for another name or
+# address (a hotspot's page that wants a login answers in the server's place)
+CERT_CODES = {9: "cert_early", 10: "cert_expired", 62: "cert_name",
+              64: "cert_name"}
+# Made by the server itself, or signed by nobody known here
+CERT_OWN = (18, 19, 20, 21)
+
+
+def cert_cause(e: Any, own: str) -> str:
+    """The reason for a certificate that was refused; own: that of one
+    nobody known here has signed. "": another ("SSL error")."""
+    code = getattr(e, "verify_code", 0)
+    return own if code in CERT_OWN else CERT_CODES.get(code, "")
+
+
+def is_action(cause: str) -> bool:
+    return _english().get(cause) == "action"
+
+
 NO_PICTURE = "sent without the picture"
+# What an SMS provider answered, before its status and words
+SMS_SAID = "SMS provider answered: "
+
+
+def sms_answers(messages: Sequence[str]) -> List[str]:
+    return [m[len(SMS_SAID):].strip() for m in messages
+            if m.startswith(SMS_SAID)]
 
 
 @functools.lru_cache(maxsize=1)
@@ -179,8 +226,10 @@ def server_of(s: Dict[str, Any]) -> str:
     """Its server's address. Only the types with a server field have one
     of the user's: what is left in it from another type is never sent a
     token."""
-    own = str(s.get("service_server") or "").rstrip("/") \
+    own = str(s.get("service_server") or "") \
         if s["provider"] in SERVERS else ""
+    if s["provider"] != "sms":      # (its address is used as it was given)
+        own = own.rstrip("/")
     if s["provider"] == "mqtt":
         # (as typed, 192.168.1.30, it is the same broker as stored)
         own = mqtt.address(own) or own
@@ -191,29 +240,57 @@ def ready(s: Dict[str, Any]) -> bool:
     """Everything a send needs is filled in."""
     t = s["provider"]
     return bool((t not in SECRETS or t in OPEN or s["secret"])
-                and (t == OTHER or server_of(s))
+                and server_of(s)
                 and (t not in CHANNELS or s["service_channel"])
-                and (t not in USERS or s["service_user"]))
+                and (t not in USERS or s["service_user"])
+                and (t != "sms" or not sms_missing(s)))
+
+
+def sms_extra(text: str, typed: bool = True
+              ) -> Optional[Dict[str, Any]]:
+    """The fields a provider needs besides the four: name=value, with a ;
+    between them. typed: true, false and whole numbers as such, as JSON has
+    them (in quotes: as text). None: it can't be read."""
+    out: Dict[str, Any] = {}
+    for part in filter(None, (x.strip() for x in text.split(";"))):
+        name, eq, value = (x.strip() for x in part.partition("="))
+        if not eq or not RX_SMS_NAME.fullmatch(name) or name in out:
+            return None
+        if len(value) > 1 and value[0] == value[-1] == '"':
+            out[name] = value[1:-1]
+        elif typed and re.fullmatch(r"true|false|0|-?[1-9][0-9]{0,14}", value):
+            out[name] = json.loads(value)
+        else:
+            out[name] = value
+    return out
+
+
+def sms_missing(s: Dict[str, Any]) -> List[str]:
+    """The field names an SMS can't be sent without that aren't filled in."""
+    return [f for f, _ in SMS_NAMES if not s[f] and (
+        f != "service_sender_name" or s["service_user"])]
+
+
+def unchecked(s: Dict[str, Any]) -> bool:
+    """An SMS provider with "Don't check the server's certificate" ticked."""
+    return str(s.get("service_check_certificate")).strip().lower() in (
+        "false", "no", "off", "0")
 
 
 def row_url(s: Dict[str, Any], priority: str,
             items: Sequence[Tuple[str, str, str]]) -> str:
     """The address for one notification (settings.row_url)."""
     t = s["provider"]
-    if t == OTHER:
-        # Longer than the service takes: several messages, as Apprise
-        # divides it, not refused
-        url = str(s["secret"])
-        if not re.search(r"[?&]overflow=", url):
-            url += ("&" if "?" in url else "?") + "overflow=split"
-        return url + ("&" if "?" in url else "?") + MARK
     at = server_of(s)
     q = {"at": at, "key": s["secret"], "to": s["service_channel"],
          "who": s["service_user"], "mention": s["service_mention"],
          "prio": priority, "group": s.get("name") or ""}
-    if q["key"] != q["key"].strip():
-        # (Apprise takes the spaces off a value's ends)
-        q["key"], q["quoted"] = f'"{q["key"]}"', "key"
+    if t == "sms":
+        q["names"] = json.dumps(dict(
+            {of: s[f] for f, of in SMS_NAMES}, format=s["service_format"],
+            parts=s["service_parts"], extra=s["service_extra"]))
+        if unchecked(s):
+            q["verify"] = "no"
     url = f"{SCHEMA}://{urlparse(at).netloc}/{t}?" + "&".join(
         f"{k}={quote(str(v), safe='')}" for k, v in q.items() if v)
     return with_buttons(url, items)
@@ -232,16 +309,8 @@ def with_buttons(url: str, items: Sequence[Tuple[str, str, str]]) -> str:
     return base + "?" + "&".join(kept)
 
 
-# At the end of an "Other" destination's address (Apprise passes over
-# what it doesn't know): a tgram:// there is Apprise's to send as it does,
-# not a Telegram destination of Pushraker's
-MARK = "prkr=other"
-
-
 def kind_of(url: str) -> str:
     """The type an address is for, of the types here ("": another)."""
-    if url.endswith(MARK):
-        return OTHER
     return url.partition("?")[0].rsplit("/", 1)[-1] \
         if url.startswith(SCHEMA + "://") else ""
 
@@ -321,8 +390,6 @@ def tidy(kind: str, field: str, text: str) -> str:
             m = re.fullmatch(r"(?i)https?://api\.day\.app/([A-Za-z0-9_-]{4,64})"
                              r"(?:/\S*)?", text)
             return m.group(1) if m else text
-        if kind == OTHER:
-            return native_address(text)
         return text
     if field == "service_server":
         return re.sub(r"(?i)^(https?://api\.day\.app)/.*", r"\1", text)
@@ -336,6 +403,10 @@ def tidy(kind: str, field: str, text: str) -> str:
         m = re.fullmatch(r"matrix:(r|roomid)/([^\s?/]+)(?:\?\S*)?", text)
         return ("#" if m.group(1) == "r" else "!") + unquote(m.group(2)) \
             if m else text
+    if kind == "sms":
+        return ", ".join(filter(None, (
+            re.sub(r"^(?:\+00|00)", "+", re.sub(r"[\s().-]", "", x))
+            for x in re.split(r"[,;\n]", text))))
     if kind == "signal":
         # (one a line, or with a ; between them)
         out = []
@@ -353,40 +424,6 @@ def tidy(kind: str, field: str, text: str) -> str:
     return text
 
 
-# A service's own link, and the file of Apprise's that reads it: only
-# those that Pushraker has no type of its own for
-NATIVE = (
-    (re.compile(r"(?i)https://[a-z0-9_.-]+\.(?:logic\.azure\.[a-z]{2,12}|"
-                r"(?:power|apps)platform(?:\.[a-z0-9-]{2,24}){1,3})[:/]"),
-     "workflows"),
-    (re.compile(r"(?i)https://chat\.googleapis\.com/"), "gchat"))
-
-
-def native_address(text: str) -> str:
-    """The Apprise address of a link as the service gives it (Microsoft
-    Teams, Google Chat), as Apprise reads it. Another: as it is."""
-    kind = next((k for rx, k in NATIVE if rx.match(text)), "")
-    if not kind or not applite.has(kind):
-        return text
-    # (what Apprise logs about it can hold the link)
-    was, log.disabled = log.disabled, True
-    try:
-        # (its own service asked, not every one there is, which would load
-        # them all)
-        service = applite.service(kind)
-        found = service.parse_native_url(text)
-        out = str(service(**found).url(privacy=False)) if found else ""
-    except Exception:
-        out = ""
-    finally:
-        log.disabled = was
-    if "://" not in out or out.startswith("http"):
-        return text
-    # (Pushraker chooses this one itself: row_url)
-    out = re.sub(r"(?<=[?&])overflow=[^&]*&?", "", out)
-    return out.rstrip("?&")
-
-
 # ---- checking the settings ------------------------------------------------
 
 def channel_ok(kind: str, to: str) -> bool:
@@ -398,70 +435,13 @@ def channel_ok(kind: str, to: str) -> bool:
         all_ = people(to)
         return 0 < len(all_) <= MAX_TO and all(
             RX_SIGNAL_TO.fullmatch(x) for x in all_)
+    if kind == "sms":
+        all_ = people(to)
+        return 0 < len(all_) <= MAX_TO and all(
+            RX_SMS_TO.fullmatch(x) for x in all_)
     if kind == "mqtt":
         return mqtt.topic_ok(to)
     return bool(RX_ACTION.fullmatch(to))
-
-
-RX_ADDRESS = re.compile(r"([A-Za-z0-9][A-Za-z0-9_+.-]{0,30})://\S{0,3000}")
-# Those that show something on the computer Pushraker runs on (some load
-# a desktop's libraries): nobody would see it, and a printer has no use
-# for them
-LOCAL = frozenset(("dbus", "kde", "qt", "glib", "gnome", "macosx",
-                   "windows", "syslog", "blink1"))
-# In a file whose kinds can't be read from its text (applite.index)
-UNLISTED = frozenset(("kodi", "kodis", "xbmc", "xbmcs"))
-
-
-@functools.lru_cache(maxsize=64)
-def _address_problem(address: str) -> Tuple[str, str]:
-    """(what's wrong, the kind) with an Apprise address: "shape",
-    "unknown" (this Apprise has no such service), "local", "library" (it
-    needs one that isn't installed), "parts"; or ("", kind)."""
-    m = RX_ADDRESS.fullmatch(address)
-    kind = m.group(1).lower() if m else ""
-    if not kind or kind in ("http", "https"):
-        return "shape", kind
-    if kind in LOCAL:
-        return "local", kind
-    if kind in applite.OWN or not (kind in UNLISTED or applite.has(kind)):
-        return "unknown", kind
-    import apprise
-    try:
-        got = apprise.Apprise.instantiate(address)
-        if got is not None:
-            # (Apprise would take its login to another server: refused)
-            return "parts" if applite.astray(
-                address + ("&" if "?" in address else "?") + MARK,
-                [got]) else "", kind
-    except Exception:
-        pass
-    return ("parts" if applite.usable(kind) else "library"), kind
-
-
-def check_address(address: str) -> str:
-    """Why an Apprise address can't be used, for the user; "" when it
-    can."""
-    # (what Apprise logs about it can hold the address)
-    was, log.disabled = log.disabled, True
-    try:
-        what, kind = _address_problem(address)
-    finally:
-        log.disabled = was
-    name = f"{kind}://"
-    if what == "shape":
-        return i18n.t("srv.svc.other.shape")
-    if what == "local":
-        return i18n.t("srv.svc.other.local", kind=name)
-    if what == "unknown":
-        import apprise
-        return i18n.t("srv.svc.other.unknown", kind=name,
-                      version=apprise.__version__)
-    if what == "library":
-        return i18n.t("srv.svc.other.library", kind=name)
-    if what == "parts":
-        return i18n.t("srv.svc.other.parts", kind=name)
-    return ""
 
 
 def problem(v: Dict[str, Any], server: Callable[[str], str]
@@ -476,14 +456,13 @@ def problems(v: Dict[str, Any], server: Callable[[str], str]
     field). v: settings.view; tidied in place. server: an address as it is
     stored, "" when it isn't one."""
     t = v["provider"]
-    if t == OTHER:
-        why = check_address(v["secret"]) if v["secret"] else \
-            i18n.t("srv.svc.other.shape")
-        return [(why, "secret")] if why else []
     out: List[Tuple[str, str]] = []
     label = LABELS[t]
-    v["service_server"] = v["service_server"].rstrip("/")
-    if t == "mqtt":
+    if t != "sms":
+        v["service_server"] = v["service_server"].rstrip("/")
+    if t == "sms":
+        out += _sms_problems(v)
+    elif t == "mqtt":
         at = mqtt.address(v["service_server"])
         if at:
             v["service_server"] = at
@@ -530,7 +509,51 @@ def problems(v: Dict[str, Any], server: Callable[[str], str]
     return out
 
 
+def _sms_problems(v: Dict[str, Any]) -> List[Tuple[str, str]]:
+    out: List[Tuple[str, str]] = []
+    at = addresses.link(v["service_server"])
+    if addresses.has_login(v["service_server"]):
+        out.append((i18n.t("srv.set.dest.login"), "service_server"))
+    elif not at or "?" in at or "#" in at:
+        out.append((i18n.t("srv.svc.bad.sms.address",
+                           example=EXAMPLES["sms"]), "service_server"))
+    else:
+        v["service_server"] = at
+    if not v["secret"]:
+        out.append((i18n.t("srv.svc.bad.sms.key"), "secret"))
+    missing, had = sms_missing(v), set()
+    for f, _ in SMS_NAMES:
+        name = v[f]
+        if f in missing:
+            out.append((i18n.t("srv.svc.bad.sms.name"), f))
+        elif name and not RX_SMS_NAME.fullmatch(name):
+            out.append((i18n.t("srv.svc.bad.sms.letters"), f))
+        elif name and name in had:
+            out.append((i18n.t("srv.svc.bad.sms.twice"), f))
+        had.add(name)
+    extra = sms_extra(v["service_extra"])
+    if extra is None:
+        out.append((i18n.t("srv.svc.bad.sms.extra"), "service_extra"))
+    elif had & set(extra):
+        out.append((i18n.t("srv.svc.bad.sms.twice"), "service_extra"))
+    if v["service_balance"]:
+        at = addresses.link(v["service_balance"])
+        if at and "#" not in at:
+            v["service_balance"] = at
+        else:
+            out.append((i18n.t("srv.svc.bad.sms.balance", example=EXAMPLES[
+                "balance"]), "service_balance"))
+    if v["service_format"] not in SMS_FORMATS:
+        v["service_format"] = SMS_FORMATS[0]
+    if v["service_parts"] not in SMS_PARTS:
+        v["service_parts"] = SMS_PARTS_DEFAULT
+    v["service_check_certificate"] = "false" if unchecked(v) else ""
+    return out
+
+
 def channel_problem(t: str) -> str:
+    if t == "sms":
+        return i18n.t("srv.svc.bad.channel.sms", max=MAX_TO)
     if t == "slack":
         return i18n.t("srv.svc.bad.channel.slack")
     if t == "matrix":
@@ -548,7 +571,9 @@ EXAMPLES = {"matrix": "https://matrix.example.com",
             "signal": "http://192.168.1.10:8080",
             "homeassistant": "http://homeassistant.local:8123",
             "bark": "https://api.day.app",
-            "mqtt": "192.168.1.30"}
+            "mqtt": "192.168.1.30",
+            "sms": "https://api.example.com/sms/send",
+            "balance": "https://api.example.com/balance"}
 
 
 def channel_labels() -> Dict[str, str]:
@@ -557,7 +582,8 @@ def channel_labels() -> Dict[str, str]:
             "matrix": i18n.t("srv.svc.chan.matrix"),
             "signal": i18n.t("srv.svc.chan.signal"),
             "homeassistant": i18n.t("srv.svc.chan.homeassistant"),
-            "mqtt": i18n.t("srv.svc.chan.mqtt")}
+            "mqtt": i18n.t("srv.svc.chan.mqtt"),
+            "sms": i18n.t("srv.svc.chan.sms")}
 
 
 def describe() -> Dict[str, Dict[str, Any]]:
@@ -569,7 +595,7 @@ def describe() -> Dict[str, Dict[str, Any]]:
             "homeassistant": i18n.t("srv.svc.tip.homeassistant"),
             "bark": i18n.t("srv.svc.tip.bark"),
             "mqtt": i18n.t("srv.svc.tip.mqtt"),
-            OTHER: i18n.t("srv.svc.tip.other")}
+            "sms": i18n.t("srv.svc.tip.sms")}
     secrets = {
         "slack": (i18n.t("srv.svc.secret.slack"),
                   i18n.t("srv.svc.secret.slack.tip"), "xoxb-..."),
@@ -580,23 +606,25 @@ def describe() -> Dict[str, Dict[str, Any]]:
         "bark": (i18n.t("srv.svc.secret.bark"),
                  i18n.t("srv.svc.secret.bark.tip"), ""),
         "mqtt": (i18n.t("srv.svc.secret.mqtt"), "", ""),
-        OTHER: (i18n.t("srv.svc.secret.other"),
-                i18n.t("srv.svc.secret.other.tip"), "service://...")}
+        "sms": (i18n.t("srv.svc.secret.sms"), "", "")}
     users = {"signal": (i18n.t("srv.svc.user.signal"),
                         i18n.t("srv.svc.user.signal.tip"), "+15551234567"),
              "mqtt": (i18n.t("srv.svc.user.mqtt"),
-                      i18n.t("srv.svc.user.mqtt.tip"), "")}
+                      i18n.t("srv.svc.user.mqtt.tip"), ""),
+             "sms": (i18n.t("srv.svc.user.sms"),
+                     i18n.t("srv.svc.user.sms.tip"), "")}
     mentions = {"slack": i18n.t("srv.svc.mention.slack.tip")}
     channels = {"slack": i18n.t("srv.svc.chan.slack.tip"),
                 "matrix": i18n.t("srv.svc.chan.matrix.tip"),
                 "signal": i18n.t("srv.svc.chan.signal.tip"),
                 "homeassistant": i18n.t("srv.svc.chan.homeassistant.tip"),
-                "mqtt": i18n.t("srv.svc.chan.mqtt.tip")}
-    warnings = {OTHER: i18n.t("srv.svc.warn.other"),
-                "bark": i18n.t("srv.svc.warn.bark"),
-                "matrix": i18n.t("srv.svc.warn.matrix")}
+                "mqtt": i18n.t("srv.svc.chan.mqtt.tip"),
+                "sms": i18n.t("srv.svc.chan.sms.tip")}
+    warnings = {"bark": i18n.t("srv.svc.warn.bark"),
+                "matrix": i18n.t("srv.svc.warn.matrix"),
+                "sms": i18n.t("srv.svc.warn.sms")}
     out: Dict[str, Dict[str, Any]] = {}
-    for t in TYPES + (OTHER,):
+    for t in TYPES:
         fields: List[Dict[str, Any]] = []
 
         def add(key: str, label: str, tip: str = "", example: str = "",
@@ -605,16 +633,36 @@ def describe() -> Dict[str, Dict[str, Any]]:
                            "example": example, "optional": optional})
         if t in SERVERS:
             add("service_server", i18n.t(
-                "srv.svc.broker" if t == "mqtt" else "srv.svc.server"),
-                i18n.t("srv.svc.server.signal.tip") if t == "signal" else "",
+                {"mqtt": "srv.svc.broker", "sms": "srv.svc.sms.address"}.get(
+                    t, "srv.svc.server")),
+                i18n.t("srv.svc.server.signal.tip") if t == "signal" else
+                i18n.t("srv.svc.sms.address.tip") if t == "sms" else "",
                 EXAMPLES[t], t in PUBLIC)
         if t in users:
-            add("service_user", *users[t], optional=t in OPEN)
+            add("service_user", *users[t], optional=t in OPEN or t == "sms")
         if t in secrets:
             add("secret", *secrets[t], optional=t in OPEN)
         if t in mentions:
             add("service_mention", i18n.t("srv.svc.mention"), mentions[t],
                 "", True)
+        if t == "sms":
+            add("service_format", i18n.t("srv.svc.sms.format"),
+                i18n.t("srv.svc.sms.format.tip"), "", True)
+            add("service_key_name", i18n.t("srv.svc.sms.key_name"),
+                i18n.t("srv.svc.sms.key_name.tip"), "api_key")
+            add("service_sender_name", i18n.t("srv.svc.sms.sender_name"),
+                i18n.t("srv.svc.sms.name.tip"), "from", True)
+            add("service_to_name", i18n.t("srv.svc.sms.to_name"),
+                i18n.t("srv.svc.sms.name.tip"), "to")
+            add("service_text_name", i18n.t("srv.svc.sms.text_name"),
+                i18n.t("srv.svc.sms.name.tip"), "message")
+            add("service_parts", i18n.t("srv.svc.sms.parts"),
+                i18n.t("srv.svc.sms.parts.tip"), "", True)
+            add("service_extra", i18n.t("srv.svc.sms.extra"),
+                i18n.t("srv.svc.sms.extra.tip"), "name=value; name2=value2",
+                True)
+            add("service_balance", i18n.t("srv.svc.sms.balance"),
+                i18n.t("srv.svc.sms.balance.tip"), EXAMPLES["balance"], True)
         # (name: a new destination's, which is stored: in English)
         out[t] = {"name": LABELS[t], "label": LABELS[t], "tip": tips[t],
                   "fields": fields,

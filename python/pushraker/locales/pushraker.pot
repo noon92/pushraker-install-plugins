@@ -127,11 +127,6 @@ msgctxt "about.guide"
 msgid "Guide"
 msgstr ""
 
-#. About tab: a link to the page where people can give money to the project. Ko-Fi is a product name.
-msgctxt "about.support"
-msgid "Support this project on Ko-Fi"
-msgstr ""
-
 #. About tab: section heading: new versions of Pushraker.
 msgctxt "about.updates"
 msgid "Updates"
@@ -702,6 +697,16 @@ msgctxt "stock.js1.progress.percent"
 msgid "Percent"
 msgstr ""
 
+#. Stock notifications, Progress: which prints it is sent for, before the percentages. {minutes}: a box with a number.
+msgctxt "stock.js1.progress.over"
+msgid "Prints over {minutes} minutes"
+msgstr ""
+
+#. Stock notifications, Progress: the ? beside "Prints over … minutes".
+msgctxt "stock.js1.progress.over_tip"
+msgid "Progress is sent only for prints that take longer than this. With 0, it is sent for every print."
+msgstr ""
+
 #. Stock notifications, Progress: a checkbox: on Discord and Telegram, one message for the whole print whose text and picture change, in place of a new one at each percentage.
 msgctxt "stock.js1.progress.update"
 msgid "One message that updates itself (Discord, Telegram)"
@@ -1003,6 +1008,21 @@ msgstr ""
 #. An error, standalone: the sign-in to Pushraker has run out. The sign-in page opens.
 msgctxt "save.js1.signed_out"
 msgid "Signed out: sign in again"
+msgstr ""
+
+#. An error, standalone, when a save failed: the sign-in to Pushraker has run out, and the page has unsaved changes. A link to sign in stands beside Save & Apply.
+msgctxt "save.js1.signed_out.text"
+msgid "Signed out. Sign in, then press Save & Apply again."
+msgstr ""
+
+#. Standalone, beside Save & Apply: the same. {link}: the next text, a link that opens in a new tab.
+msgctxt "save.js1.signed_out.unsaved"
+msgid "Signed out. {link}, then press Save & Apply again."
+msgstr ""
+
+#. The link in the text before this one. It opens in a new tab.
+msgctxt "save.js1.signed_out.link"
+msgid "Sign in"
 msgstr ""
 
 #. An error when the page can't be read. Moonraker is the printer's own server program: don't translate. An API key is a kind of password.
@@ -1417,29 +1437,9 @@ msgctxt "save.js2.failed"
 msgid "{printer}: {error}"
 msgstr ""
 
-#. Save & Apply's window: a setting was turned on.
-msgctxt "save.js2.updates.on"
-msgid "Check for updates automatically on."
-msgstr ""
-
-#. Save & Apply's window: a setting was turned off.
-msgctxt "save.js2.updates.off"
-msgid "Check for updates automatically off."
-msgstr ""
-
 #. Save & Apply's window, a red line: a setting couldn't be saved. {error} is why.
 msgctxt "save.js2.updates.failed"
 msgid "Check for updates automatically: {error}"
-msgstr ""
-
-#. Save & Apply's window. System notifications are Pushraker's own (its errors and updates).
-msgctxt "save.js2.system.saved"
-msgid "System notifications: saved."
-msgstr ""
-
-#. Save & Apply, a line in the window.
-msgctxt "save.js2.dnd.saved"
-msgid "Do not disturb: saved"
 msgstr ""
 
 #. Save & Apply, a line in the window.
@@ -1462,39 +1462,14 @@ msgctxt "save.js2.system.failed"
 msgid "System notifications: {error}"
 msgstr ""
 
-#. Save & Apply's window.
-msgctxt "save.js2.dest.saved"
-msgid "Destinations: saved."
-msgstr ""
-
 #. Save & Apply's window, a red line. {error} is why.
 msgctxt "save.js2.dest.failed"
 msgid "Destinations: {error}"
 msgstr ""
 
-#. Save & Apply's window: how many notifications the history keeps ({number}), or how many MB ({size}).
-msgctxt "save.js2.history.keep"
-msgid "Notification history: the newest {number} are kept, up to {size} MB."
-msgstr ""
-
-#. Save & Apply's window: no notifications are kept.
-msgctxt "save.js2.history.off"
-msgid "Notification history: off."
-msgstr ""
-
 #. Save & Apply's window, a red line. {error} is why.
 msgctxt "save.js2.history.failed"
 msgid "Notification history: {error}"
-msgstr ""
-
-#. Save & Apply's window: debug logging (a detailed log) is on; {size} is its largest size.
-msgctxt "save.js2.debug.on"
-msgid "Debug logging on, at most {size} MB."
-msgstr ""
-
-#. Save & Apply's window: debug logging (a detailed log) is off; {size} is its largest size.
-msgctxt "save.js2.debug.off"
-msgid "Debug logging off, at most {size} MB."
 msgstr ""
 
 #. Save & Apply's window, a red line. {error} is why.
@@ -2357,14 +2332,14 @@ msgctxt "dest.pushover.user"
 msgid "User key"
 msgstr ""
 
-#. A Pushover destination, under "User key": the start of the sentence "Shown on your Pushover dashboard." The link "Pushover" follows.
+#. A Pushover destination, under "User key": the sentence ends with the link "pushover.net" and a full stop. Settings is a screen of the Pushover app.
 msgctxt "dest.pushover.user_hint.before"
-msgid "Shown on your"
+msgid "In the Pushover app, under Settings. Or sign in on"
 msgstr ""
 
-#. A Pushover destination, under "User key": the end of the sentence "Shown on your Pushover dashboard.", after the link "Pushover".
+#. A Pushover destination, under "User key": what follows the link "pushover.net".
 msgctxt "dest.pushover.user_hint.after"
-msgid "dashboard."
+msgid "."
 msgstr ""
 
 #. A Pushover destination: label. "Application API token" is Pushover's own name for it.
@@ -2377,9 +2352,14 @@ msgctxt "dest.pushover.show"
 msgid "Show"
 msgstr ""
 
-#. A Pushover destination, under the token.
-msgctxt "dest.pushover.token_hint"
-msgid "Create an application for the printer on pushover.net."
+#. A Pushover destination, under the token: the start of the sentence. The link "pushover.net/apps/build" follows.
+msgctxt "dest.pushover.token_hint.before"
+msgid "Create one on"
+msgstr ""
+
+#. A Pushover destination, under the token: what follows the link "pushover.net/apps/build". Application is Pushover's own word.
+msgctxt "dest.pushover.token_hint.after"
+msgid ". Pushover calls anything that sends notifications an application. Enter any name, for example Printer."
 msgstr ""
 
 #. A Pushover destination: label of the box for a device's name.
@@ -2637,6 +2617,41 @@ msgctxt "dest.email.none"
 msgid "None (unencrypted)"
 msgstr ""
 
+#. An email destination: a checkbox under the kind of encryption, for a mail server that somebody runs themselves.
+msgctxt "dest.email.any"
+msgid "Don't check the server's certificate"
+msgstr ""
+
+#. The ? of "Don't check the server's certificate" (dest.email.any).
+msgctxt "dest.email.any.tip"
+msgid "For self-hosted mail servers with a self-made certificate."
+msgstr ""
+
+#. In bold red beside "Don't check the server's certificate" (dest.email.any), as long as it is ticked. Short.
+msgctxt "dest.email.any.warn"
+msgid "⚠️ Warning: may compromise security"
+msgstr ""
+
+#. The title of the window that asks, once "Don't check the server's certificate" (dest.email.any) is ticked.
+msgctxt "dest.email.any.title"
+msgid "⚠️ Don't check the server's certificate?"
+msgstr ""
+
+#. The text of that window.
+msgctxt "dest.email.any.text"
+msgid "For security, Pushraker checks that your mail server really is the one it says it is. A self-hosted mail server often uses a self-made certificate, which cannot be verified. Enable this only for self-hosted mail servers; use elsewhere can severely compromise security."
+msgstr ""
+
+#. The red button of that window: the certificate isn't checked.
+msgctxt "dest.email.any.yes"
+msgid "Don't Check"
+msgstr ""
+
+#. The green button of that window: the box stays unticked.
+msgctxt "dest.email.any.keep"
+msgid "Keep Checking"
+msgstr ""
+
 #. An email destination: label of the box for the mail account's username.
 msgctxt "dest.email.username"
 msgid "Username"
@@ -2864,9 +2879,14 @@ msgctxt "dnd.js.nodays"
 msgid "Does nothing: no day chosen"
 msgstr ""
 
-#. Pushraker's Do not disturb tab: in red under one set of times when none of its checkboxes (Lower the priority by 1, Only faults and errors, Send nothing) is ticked.
+#. Pushraker's Do not disturb tab: in red under one set of times when none of its checkboxes (Lower the priority by 1, Only faults and errors, Dark mode, Send nothing) is ticked.
 msgctxt "dnd.js.nowhat"
-msgid "Does nothing: none of the three boxes is ticked"
+msgid "Does nothing: no box is ticked"
+msgstr ""
+
+#. Pushraker's Do not disturb tab: in red under one set of times that has only Dark mode ticked, when none of its printers has the setting Turn on light for pictures at Yes.
+msgctxt "dnd.js.nolight"
+msgid "Does nothing: Turn on light for pictures is off"
 msgstr ""
 
 #. Pushraker's Do not disturb tab: in red under one set of times when no destination is ticked under Applies to.
@@ -2917,6 +2937,31 @@ msgstr ""
 #. Pushraker's Do not disturb tab: a checkbox. At these times nothing is sent.
 msgctxt "dnd.js.nothing"
 msgid "Send nothing"
+msgstr ""
+
+#. Pushraker's Do not disturb tab: a checkbox. At these times, the printer's light isn't turned on for pictures. Greyed while not even one printer has the setting Turn on light for pictures at Yes.
+msgctxt "dnd.js.dark"
+msgid "Dark mode"
+msgstr ""
+
+#. Pushraker's Do not disturb tab: the tooltip of the ? beside Dark mode. "Turn on light for pictures" is a setting on a printer's General tab.
+msgctxt "dnd.js.dark.tip"
+msgid "Disables Turn on light for pictures."
+msgstr ""
+
+#. Pushraker's Do not disturb tab: after dnd.js.dark.tip, while the checkbox is greyed. There is one printer, without a light for pictures.
+msgctxt "dnd.js.dark.tip.no_light"
+msgid "This printer has no light that Pushraker can turn on."
+msgstr ""
+
+#. Pushraker's Do not disturb tab: after dnd.js.dark.tip, while the checkbox is greyed. There is one printer.
+msgctxt "dnd.js.dark.tip.off"
+msgid "Not available while that setting is off."
+msgstr ""
+
+#. Pushraker's Do not disturb tab: after dnd.js.dark.tip, while the checkbox is greyed. There are several printers.
+msgctxt "dnd.js.dark.tip.none"
+msgid "Not available while that setting is off on every printer."
 msgstr ""
 
 #. Pushraker's Do not disturb tab: a heading over the lists of destinations and printers these times apply to.
@@ -7468,11 +7513,6 @@ msgctxt "setup.js1.run_failed"
 msgid "Done, with errors"
 msgstr ""
 
-#. An error: the user has to sign in to Pushraker again.
-msgctxt "setup.js2.signedout"
-msgid "Signed out: sign in again"
-msgstr ""
-
 #. Pushraker › Printer: Pushraker has no support made for this printer's model. Klipper is the printer's software.
 msgctxt "setup.js2.printer.unknown"
 msgid "Not recognised: Pushraker works with this printer as a generic Klipper printer"
@@ -8536,11 +8576,6 @@ msgctxt "home.about.guide"
 msgid "Guide"
 msgstr ""
 
-#. Standalone, Pushraker › About tab: link to the page where one can give money. Ko-Fi is a website.
-msgctxt "home.about.kofi"
-msgid "Support this project on Ko-Fi"
-msgstr ""
-
 #. Standalone, Pushraker › About tab: heading over the check for a newer Pushraker.
 msgctxt "home.updates.title"
 msgid "Updates"
@@ -8603,7 +8638,7 @@ msgstr ""
 
 #. Standalone, Pushraker › Tailscale tab: the explanation behind the ? beside the heading. Tailscale is a private network service; a tailnet is one user's private network in it.
 msgctxt "home.ts.tip"
-msgid "Open each printer's web page and camera from anywhere on your tailnet, through this computer: no Tailscale on the printer, no router settings. Each printer gets a Tailscale name, like 192-168-0-215-via-7."
+msgid "Open each printer's web page and camera from anywhere on your tailnet, through this computer: no Tailscale on the printer, no router settings. Each printer gets a Tailscale name, like 192-0-2-51-via-7."
 msgstr ""
 
 #. Standalone, Pushraker › Tailscale tab: the large link to the guide: its title.
@@ -13314,6 +13349,11 @@ msgctxt "srv.set.progress_values"
 msgid "Progress: three percentages, 1 to 99"
 msgstr ""
 
+#. Shown when settings can't be saved (settings pages): the notification "Progress".
+msgctxt "srv.set.progress_over"
+msgid "Progress: prints over 0 to 9999 minutes"
+msgstr ""
+
 #. Shown when settings can't be saved (settings pages): {setting} is a setting's name in the settings file, in English.
 msgctxt "srv.set.control"
 msgid "{setting}: control characters are not allowed"
@@ -13829,6 +13869,11 @@ msgctxt "srv.set.summary.not_set_up"
 msgid "Enabled (not set up)"
 msgstr ""
 
+#. A button of the notification that tells of the upgrade from 0.4: opens Pushraker's settings page.
+msgctxt "srv.set.title.pushraker"
+msgid "Open Pushraker"
+msgstr ""
+
 #. A button of the notification "Maintenance due": opens the list of maintenance reminders.
 msgctxt "srv.set.title.maintenance"
 msgid "Maintenance"
@@ -13912,11 +13957,6 @@ msgstr ""
 #. An error on the settings pages.
 msgctxt "srv.cmp.save.nothing"
 msgid "Could not write the settings: {why}. Nothing was saved."
-msgstr ""
-
-#. An error on the settings pages: a note after saving; Gotify is a service's name.
-msgctxt "srv.cmp.save.gotify"
-msgid "{destination}: text only (Gotify doesn't take pictures)."
 msgstr ""
 
 #. An error on the settings pages: a note after saving. Moonraker is the printer's software.
@@ -14074,9 +14114,19 @@ msgctxt "srv.disk.not_saved"
 msgid "The disk is full: nothing was saved. Delete some files, then save again."
 msgstr ""
 
+#. An error when settings are saved.
+msgctxt "srv.disk.not_saved_read_only"
+msgid "The disk is read-only: nothing was saved. A memory card or disk that is failing can become read-only."
+msgstr ""
+
 #. Why something couldn't be saved; in the middle of a sentence, after a colon.
 msgctxt "srv.disk.full"
 msgid "the disk is full"
+msgstr ""
+
+#. Why something couldn't be saved; in the middle of a sentence, after a colon.
+msgctxt "srv.disk.read_only"
+msgid "the disk is read-only: nothing can be written to it"
 msgstr ""
 
 #. In the notification Disk almost full: what fills the disk, before a size (Timelapses: 4.1 GB). Videos of finished prints.
@@ -14157,6 +14207,36 @@ msgstr ""
 #. An error on the settings pages.
 msgctxt "srv.cmp.restore.bad"
 msgid "Can't restore this backup: {why}"
+msgstr ""
+
+#. The start of a Pushraker errors notification, before a colon and the reason: a destination's name, or "an address" (srv.cmp.left_out.address).
+msgctxt "srv.cmp.left_out"
+msgid "Nothing is sent to {destination}"
+msgstr ""
+
+#. In place of a destination's name: an address in Moonraker's settings file, by the setting it is in. Follows "Nothing is sent to".
+msgctxt "srv.cmp.left_out.address"
+msgid "the address of {option} in moonraker.conf"
+msgstr ""
+
+#. Why nothing is sent to an address; after a colon.
+msgctxt "srv.cmp.left_out.wrong"
+msgid "the address isn't one that can be used"
+msgstr ""
+
+#. Why nothing is sent to an address; after a colon. {kind}: how the address starts, such as slack://.
+msgctxt "srv.cmp.left_out.kind"
+msgid "Pushraker doesn't send to this kind of address ({kind}...)"
+msgstr ""
+
+#. Why nothing is sent to a destination; after a colon. "Other (Apprise address)" was a type of destination in one version.
+msgctxt "srv.cmp.left_out.other"
+msgid "Pushraker no longer has the type \"Other (Apprise address)\". Add a destination of another type"
+msgstr ""
+
+#. At the top of the settings page. "Other (Apprise address)" was a type of destination in one version.
+msgctxt "srv.cmp.left_out.page"
+msgid "Nothing is sent to {destinations}: Pushraker no longer has the type \"Other (Apprise address)\". Add a destination of another type."
 msgstr ""
 
 #. The start of a Pushraker errors notification, before a colon and what was done: a settings file (its name) was damaged, for example by a power cut.
@@ -14309,6 +14389,11 @@ msgctxt "srv.cmp.test.dnd.off"
 msgid "nothing is sent"
 msgstr ""
 
+#. Send Test, a line in the window: Do not disturb's Dark mode or Send nothing applies to the printer now.
+msgctxt "srv.cmp.test.dark"
+msgid "Do not disturb: the printer's light isn't turned on for the picture."
+msgstr ""
+
 #. Send Test, a test notification, or a line about it in the window.
 msgctxt "srv.cmp.test.picture"
 msgid "Attaching a camera snapshot"
@@ -14347,6 +14432,11 @@ msgstr ""
 #. Send Test, a test notification, or a line about it in the window: s is seconds.
 msgctxt "srv.cmp.test.sent"
 msgid "Sent to {destination} ({seconds} s)."
+msgstr ""
+
+#. Send Test, a line in the window after "Sent to ...": a picture was taken, but this destination got the text without it.
+msgctxt "srv.cmp.test.text_only"
+msgid "{destination}: sent without the picture."
 msgstr ""
 
 #. Send Test, a test notification, or a line about it in the window.
@@ -14467,6 +14557,11 @@ msgstr ""
 #. Why there's no camera picture, in a notification ("Error sending camera image: …"), the editor or a picture in its place.
 msgctxt "srv.cmp.cam.failed"
 msgid "the printer's camera failed ({why})"
+msgstr ""
+
+#. Why there's no camera picture, in a notification ("Error sending camera image: …"), the editor or a picture in its place. The log is Pushraker's own.
+msgctxt "srv.cmp.cam.unconverted"
+msgid "the camera's picture isn't a JPEG and couldn't be converted (the log says why)"
 msgstr ""
 
 #. Why there's no camera picture, in a notification ("Error sending camera image: …"), the editor or a picture in its place.
@@ -15464,10 +15559,12 @@ msgctxt "srv.cmp.cause.dealt_with"
 msgid "dealt with meanwhile"
 msgstr ""
 
-#. Why notifications weren't sent, in a few words (after a colon): their destination couldn't be reached for a long time, and more than {most} (a number) waited for it.
-msgctxt "srv.cmp.cause.waiting"
-msgid "more than {most} waiting"
-msgstr ""
+#. In the notification "Pushraker errors", after "Notification queue overloaded (name):": how many notifications were given up, because too many waited for a destination that couldn't be reached. {n} is the number.
+msgctxt "srv.cmp.cause.dropped"
+msgid "{n} notification dropped"
+msgid_plural "{n} notifications dropped"
+msgstr[0] ""
+msgstr[1] ""
 
 #. The last line of a notification that is repeated until somebody takes care of the printer. {time} is how long it has waited (25m, 1h 05m): the print is paused.
 msgctxt "srv.cmp.remind.paused"
@@ -15552,6 +15649,26 @@ msgstr ""
 #. An error on the settings pages: a backup or a notification's file. {to} is an email address or a destination's name.
 msgctxt "srv.cmp.file.unsent"
 msgid "Not sent to {to} ({why})"
+msgstr ""
+
+#. The title of a notification sent once, after Pushraker was upgraded from version 0.4. {version} is 0.5, for example.
+msgctxt "srv.cmp.upgraded.title"
+msgid "⬆️ Pushraker upgraded to {version}"
+msgstr ""
+
+#. The text of that notification.
+msgctxt "srv.cmp.upgraded.text"
+msgid "Some features need your attention or configuration."
+msgstr ""
+
+#. A line of that notification, for each MMU (a multi-filament unit) the printer has: {name} is its name, such as multiACE.
+msgctxt "srv.cmp.upgraded.plugin"
+msgid "Install the plugin for notifications from {name}."
+msgstr ""
+
+#. The last line of that notification, when the address of Pushraker's settings page isn't known.
+msgctxt "srv.cmp.upgraded.where"
+msgid "Open Pushraker's settings page."
 msgstr ""
 
 #. The last line of the notification "New supported hardware detected": one plugin; the words after the colon are the page's menu.
@@ -15869,9 +15986,24 @@ msgctxt "srv.cmp.trying_for"
 msgid "Still trying for {time}"
 msgstr ""
 
-#. In the notification "Pushraker errors": {destination} is a destination's name; the reason follows after a colon. The destination couldn't be reached for a long time; of the notifications that waited for it, the oldest were given up.
+#. In the notification "Pushraker errors": {destination} is a destination's name; how many were dropped follows after a colon. The destination couldn't be reached for a while; of the notifications that waited for it, the oldest were given up.
 msgctxt "srv.cmp.dropped"
-msgid "Couldn't send the oldest notifications to {destination}"
+msgid "Notification queue overloaded ({destination})"
+msgstr ""
+
+#. In the notification "Pushraker errors", a sentence after how many notifications were dropped. Notification history is a page of Pushraker's.
+msgctxt "srv.cmp.dropped_more"
+msgid "See Notification history for details"
+msgstr ""
+
+#. In the notification "Pushraker errors": {name} is the name of an incoming webhook, a secret address another program sends notifications to; the reason follows after a colon.
+msgctxt "srv.cmp.hook_large"
+msgid "Incoming webhook {name}"
+msgstr ""
+
+#. In the notification "Pushraker errors", after "Incoming webhook (name):": another program sent more than {size} MB at once, so nothing of it was sent on.
+msgctxt "srv.cmp.cause.hook_large"
+msgid "a request over {size} MB was refused"
 msgstr ""
 
 #. A link in the notification "Software updates": what changed in the program {name}.
@@ -16266,7 +16398,7 @@ msgstr ""
 
 #. When a Telegram chat or a Discord user is looked up while saving: Start is Telegram's own button.
 msgctxt "srv.set.lookup.telegram_start"
-msgid "Open your bot in Telegram and press Start (or send it any message), then try again. To use a group, add the bot to it and send a message there."
+msgid "Open your bot in Telegram and press Start (or send it any message), then try again. It can take Telegram a few minutes to pass that on. To use a group, add the bot to it and send a message there."
 msgstr ""
 
 #. When a Telegram chat or a Discord user is looked up while saving: @BotFather is a Telegram account.
@@ -17419,9 +17551,9 @@ msgctxt "login.go"
 msgid "Log in"
 msgstr ""
 
-#. The list of destination types: any service Apprise knows, by its address. Apprise is a program's name.
-msgctxt "srv.svc.type.other"
-msgid "Other (Apprise address)"
+#. The login page, under its button: a link to the guide.
+msgctxt "login.forgot"
+msgid "Forgot the password?"
 msgstr ""
 
 #. Why a notification couldn't be sent (Send Test, a Pushraker error, the history); follows the service's name and a colon, or is in brackets.
@@ -17442,6 +17574,16 @@ msgstr ""
 #. Why a notification couldn't be sent (Send Test, a Pushraker error, the history); follows the service's name and a colon, or is in brackets. Discord's forum channels; thread_id is a word in the address.
 msgctxt "srv.svc.why.thread"
 msgid "a forum channel needs a post: add ?thread_id= and the post's ID to the webhook URL"
+msgstr ""
+
+#. Why a notification couldn't be sent (Send Test, a Pushraker error, the history); follows the service's name and a colon, or is in brackets. Discord, a direct message.
+msgctxt "srv.svc.why.dm"
+msgid "the bot can't message this user: they must share a server with it and allow direct messages there"
+msgstr ""
+
+#. Why a notification couldn't be sent (Send Test, a Pushraker error, the history); follows the service's name and a colon, or is in brackets. Discord, a server channel.
+msgctxt "srv.svc.why.webhook"
+msgid "the webhook no longer exists, or its URL is wrong"
 msgstr ""
 
 #. Why a notification couldn't be sent (Send Test, a Pushraker error, the history); follows the service's name and a colon, or is in brackets. Slack's apps have permissions.
@@ -17485,6 +17627,11 @@ msgid "device key not known"
 msgstr ""
 
 #. Why a notification couldn't be sent (Send Test, a Pushraker error, the history); follows the service's name and a colon, or is in brackets.
+msgctxt "srv.svc.why.sms_refused"
+msgid "refused by the SMS provider"
+msgstr ""
+
+#. Why a notification couldn't be sent (Send Test, a Pushraker error, the history); follows the service's name and a colon, or is in brackets.
 msgctxt "srv.svc.why.busy"
 msgid "the service asked to wait"
 msgstr ""
@@ -17504,29 +17651,9 @@ msgctxt "srv.svc.why.odd"
 msgid "unexpected answer, check the server URL"
 msgstr ""
 
-#. In red, when a destination's setting is wrong.
-msgctxt "srv.svc.other.shape"
-msgid "Enter an Apprise address. It starts with the service's name and ://"
-msgstr ""
-
-#. In red, when a destination's setting is wrong. {kind}: dbus://, for example.
-msgctxt "srv.svc.other.local"
-msgid "{kind} shows notifications on the computer Pushraker runs on: not supported"
-msgstr ""
-
-#. In red, when a destination's setting is wrong. {kind}: zulip://, for example. {version}: Apprise's.
-msgctxt "srv.svc.other.unknown"
-msgid "The Apprise installed here ({version}) has no {kind}"
-msgstr ""
-
-#. In red, when a destination's setting is wrong. {kind}: mqtt://, for example.
-msgctxt "srv.svc.other.library"
-msgid "{kind} needs a library that isn't installed here"
-msgstr ""
-
-#. In red, when a destination's setting is wrong. {kind}: zulip://, for example.
-msgctxt "srv.svc.other.parts"
-msgid "Something is missing or wrong in the {kind} address"
+#. Why a notification couldn't be sent; follows the service's name and a colon, or is in brackets.
+msgctxt "srv.svc.why.page"
+msgid "a web page answered instead of the service. Check the server's address and the internet connection"
 msgstr ""
 
 #. In red, when a destination's setting is wrong. {service}: a service's name.
@@ -17659,11 +17786,6 @@ msgctxt "srv.svc.tip.bark"
 msgid "Bark: free and open source, for iPhone. Use the public server or a self-hosted one."
 msgstr ""
 
-#. The ? beside a destination's Type: what the service is and what it costs. Apprise is the program Pushraker sends with.
-msgctxt "srv.svc.tip.other"
-msgid "Any other service that Apprise, the software Pushraker sends with, can reach."
-msgstr ""
-
 #. A destination's tab: label of a box.
 msgctxt "srv.svc.server"
 msgid "Server URL"
@@ -17724,16 +17846,6 @@ msgctxt "srv.svc.secret.bark.tip"
 msgid "In the Bark app: the part of your address after the server's name."
 msgstr ""
 
-#. A destination's tab: label of a box.
-msgctxt "srv.svc.secret.other"
-msgid "Apprise address"
-msgstr ""
-
-#. A destination's tab: the ? beside a box. Apprise is a program's name.
-msgctxt "srv.svc.secret.other.tip"
-msgid "How to write a service's address is at appriseit.com. Kept as a secret."
-msgstr ""
-
 #. A destination's tab: label of a box. Who a message mentions.
 msgctxt "srv.svc.mention"
 msgid "Mention"
@@ -17742,11 +17854,6 @@ msgstr ""
 #. A destination's tab: the ? beside a box. The words here, channel and everyone are typed as they are.
 msgctxt "srv.svc.mention.slack.tip"
 msgid "High and max priority mention whoever is entered here: a member ID, or the word here, channel or everyone. Slack alerts phones for mentions only, unless told otherwise."
-msgstr ""
-
-#. A destination's tab, in red under its type: a limit of the service.
-msgctxt "srv.svc.warn.other"
-msgid "Only the text is sure to arrive, and perhaps the picture. Buttons, priority and channels don't apply."
 msgstr ""
 
 #. A destination's tab, in red under its type: a limit of the service.
@@ -20704,6 +20811,51 @@ msgctxt "srv.svc.why.certificate"
 msgid "this computer doesn't trust the broker's certificate"
 msgstr ""
 
+#. Why a notification couldn't be sent; follows the service's name and a colon, or is in brackets.
+msgctxt "srv.svc.why.mail_certificate"
+msgid "the mail server's certificate isn't trusted. If the server is your own, tick \"Don't check the server's certificate\" at this destination"
+msgstr ""
+
+#. Why a notification couldn't be sent; follows the service's name and a colon, or is in brackets.
+msgctxt "srv.svc.why.cert_early"
+msgid "the server's certificate isn't valid yet. Check the date and time of the device Pushraker runs on"
+msgstr ""
+
+#. Why a notification couldn't be sent; follows the service's name and a colon, or is in brackets.
+msgctxt "srv.svc.why.cert_expired"
+msgid "the server's certificate has expired. Check the date and time of the device Pushraker runs on, or renew the server's certificate"
+msgstr ""
+
+#. Why a notification couldn't be sent; follows the service's name and a colon, or is in brackets.
+msgctxt "srv.svc.why.cert_name"
+msgid "the server's certificate is for another server. Check the server's address"
+msgstr ""
+
+#. Why a notification couldn't be sent; follows the service's name and a colon, or is in brackets.
+msgctxt "srv.svc.why.cert_own"
+msgid "the server's certificate isn't trusted: it is self-made, or signed by somebody this device doesn't know"
+msgstr ""
+
+#. Why a notification couldn't be sent; follows the service's name and a colon, or is in brackets.
+msgctxt "srv.svc.why.mail_login"
+msgid "the mail server doesn't accept a user name and password this way. Choose another encryption at this destination, or leave both empty"
+msgstr ""
+
+#. Why a notification couldn't be sent; follows the service's name and a colon, or is in brackets.
+msgctxt "srv.svc.why.mail_letters"
+msgid "the email user name or password has characters that can't be sent, such as accented letters"
+msgstr ""
+
+#. Why a notification couldn't be sent; follows the service's name and a colon, or is in brackets.
+msgctxt "srv.svc.why.mail_starttls"
+msgid "the mail server doesn't offer STARTTLS. Choose another encryption at this destination"
+msgstr ""
+
+#. An email destination: above the buttons after its name and a colon, and at the checkbox it names (dest.email.any).
+msgctxt "srv.set.mail_untrusted"
+msgid "The mail server's certificate isn't trusted, so no email is sent. If the server is your own, tick \"Don't check the server's certificate\"."
+msgstr ""
+
 #. In red, when an MQTT destination's address is wrong.
 msgctxt "srv.svc.bad.broker"
 msgid "Enter the MQTT broker's address, for example 192.168.1.30."
@@ -20839,11 +20991,6 @@ msgctxt "dest.start.bark"
 msgid "Free, open-source iPhone app for push notifications"
 msgstr ""
 
-#. A new destination's tab: the line under "... configuration guide" on the card, what the service is. As short as possible.
-msgctxt "dest.start.apprise"
-msgid "Reaches many other services, each by an address of its own"
-msgstr ""
-
 #. Standalone, a window after Save & Apply: a printer is being removed, and Pushraker's own notifications go to its topic.
 msgctxt "save.sys.title"
 msgid "⚠️ Check where System notifications go"
@@ -20877,4 +21024,224 @@ msgstr ""
 #. Standalone, Install another version: the first line of the drop-down list.
 msgctxt "home.ver.pick"
 msgid "Choose a version…"
+msgstr ""
+
+#. The ? beside a destination's Type: what the service is and what it costs.
+msgctxt "srv.svc.tip.sms"
+msgid "SMS: a text message on any phone, without an app. Needs an account with an SMS provider that has an API; each message is paid for."
+msgstr ""
+
+#. A destination's tab: a note in grey under Type.
+msgctxt "srv.svc.warn.sms"
+msgid "Text only: an SMS can't have a picture or buttons. Your SMS provider charges for each message."
+msgstr ""
+
+#. A destination's tab: label of a box. Where an SMS provider takes messages from other programs.
+msgctxt "srv.svc.sms.address"
+msgid "API address"
+msgstr ""
+
+#. A destination's tab: the ? beside a box.
+msgctxt "srv.svc.sms.address.tip"
+msgid "The address in the curl example in your SMS provider's instructions for sending a message. It starts with https:// and has no key in it."
+msgstr ""
+
+#. A destination's tab: label of a drop-down: how the message is sent to the SMS provider (JSON or Form).
+msgctxt "srv.svc.sms.format"
+msgid "Format"
+msgstr ""
+
+#. A destination's tab: the ? beside a drop-down. JSON is a name; application/x-www-form-urlencoded is what a provider's instructions call it.
+msgctxt "srv.svc.sms.format.tip"
+msgid "What your SMS provider's instructions ask for. Form is also called application/x-www-form-urlencoded."
+msgstr ""
+
+#. A destination's tab, SMS: an entry of the Format drop-down, beside JSON (a web form's data).
+msgctxt "dest.svc.sms.form"
+msgid "Form"
+msgstr ""
+
+#. A destination's tab: label of a box.
+msgctxt "srv.svc.secret.sms"
+msgid "API key"
+msgstr ""
+
+#. A destination's tab: label of a box: who a text message is from.
+msgctxt "srv.svc.user.sms"
+msgid "Sender"
+msgstr ""
+
+#. A destination's tab: the ? beside a box.
+msgctxt "srv.svc.user.sms.tip"
+msgid "The number or name the messages come from. It must be one your SMS provider allows."
+msgstr ""
+
+#. A destination's tab: label of a box: what the SMS provider calls the sender in its instructions (from, originator...).
+msgctxt "srv.svc.sms.sender_name"
+msgid "Field name: sender"
+msgstr ""
+
+#. A destination's tab: label of a box: what the SMS provider calls the API key in its instructions.
+msgctxt "srv.svc.sms.key_name"
+msgid "Field name: API key"
+msgstr ""
+
+#. A destination's tab: label of a box: what the SMS provider calls the recipient in its instructions.
+msgctxt "srv.svc.sms.to_name"
+msgid "Field name: recipient"
+msgstr ""
+
+#. A destination's tab: label of a box: what the SMS provider calls the message in its instructions.
+msgctxt "srv.svc.sms.text_name"
+msgid "Field name: message"
+msgstr ""
+
+#. A destination's tab: the ? beside a box for one of an SMS provider's field names.
+msgctxt "srv.svc.sms.name.tip"
+msgid "What your SMS provider's instructions call this field. Capital letters matter."
+msgstr ""
+
+#. A destination's tab: the ? beside a box. Authorization and Bearer are names, not translated.
+msgctxt "srv.svc.sms.key_name.tip"
+msgid "What your SMS provider's instructions call this field. Capital letters matter. If the key goes in the Authorization header, enter Authorization here, and Bearer and a space before the key."
+msgstr ""
+
+#. The Channel column of the Destinations table: what goes in the box.
+msgctxt "srv.svc.chan.sms"
+msgid "Numbers"
+msgstr ""
+
+#. The ? in the Channel column of the Destinations table.
+msgctxt "srv.svc.chan.sms.tip"
+msgid "Who gets this printer's messages: phone numbers with the country code, separated by commas."
+msgstr ""
+
+#. A destination's problem. {example}: an address.
+msgctxt "srv.svc.bad.sms.address"
+msgid "API address must look like {example}"
+msgstr ""
+
+#. A destination's problem. {example}: an address.
+msgctxt "srv.svc.bad.sms.balance"
+msgid "Balance address must look like {example}"
+msgstr ""
+
+#. A destination's problem.
+msgctxt "srv.svc.bad.sms.key"
+msgid "Enter the API key"
+msgstr ""
+
+#. A destination's problem, under the box for one of an SMS provider's field names.
+msgctxt "srv.svc.bad.sms.name"
+msgid "Enter the field name from your SMS provider's instructions"
+msgstr ""
+
+#. A destination's problem, under the box for one of an SMS provider's field names.
+msgctxt "srv.svc.bad.sms.letters"
+msgid "A field name has only letters A to Z, digits, _, - and dots, and no spaces"
+msgstr ""
+
+#. A destination's problem, under the box for one of an SMS provider's field names.
+msgctxt "srv.svc.bad.sms.twice"
+msgid "This field name is used twice"
+msgstr ""
+
+#. A destination's tab, SMS: under the box for the sender's field name, when a sender was entered and this was not.
+msgctxt "dest.svc.sms.sender_missing"
+msgid "Enter the sender's field name"
+msgstr ""
+
+#. A destination's problem. {max}: a number.
+msgctxt "srv.svc.bad.channel.sms"
+msgid "Phone numbers must have + and the country code first, such as +15551234567; {max} at most, separated by commas"
+msgstr ""
+
+#. Send Test's window, a line. {answer}: the HTTP status and what the SMS provider's server answered.
+msgctxt "srv.cmp.test.sms_answer"
+msgid "SMS provider answered: {answer}"
+msgstr ""
+
+#. A new destination's tab: the line under "... configuration guide" on the card, what the service is. As short as possible.
+msgctxt "dest.start.sms"
+msgid "Text messages through an SMS provider of your choice"
+msgstr ""
+
+#. A destination's tab, SMS: an entry of the Format drop-down. A name.
+msgctxt "dest.svc.sms.json"
+msgid "JSON"
+msgstr ""
+
+#. A destination's tab, SMS: label of a drop-down: how many SMSs one notification may take.
+msgctxt "srv.svc.sms.parts"
+msgid "Longest message"
+msgstr ""
+
+#. A destination's tab, SMS: the ? beside a drop-down.
+msgctxt "srv.svc.sms.parts.tip"
+msgid "Your SMS provider charges for each SMS. Longer texts are cut. Fewer characters fit in Arabic, Russian and other non-Latin alphabets."
+msgstr ""
+
+#. A destination's tab, SMS: an entry of the Longest message drop-down. {count}: how many SMSs. {chars}: how many Latin characters fit.
+msgctxt "dest.svc.sms.parts"
+msgid "{count} SMS ({chars} Latin characters)"
+msgstr ""
+
+#. A destination's tab, SMS: label of a box.
+msgctxt "srv.svc.sms.extra"
+msgid "Extra fields"
+msgstr ""
+
+#. A destination's tab, SMS: the ? beside a box. name=value and the quotes stay as they are.
+msgctxt "srv.svc.sms.extra.tip"
+msgid "Other fields your SMS provider's instructions require, as name=value, separated by semicolons. In JSON, true, false and whole numbers are sent as such; put a value in quotes to send it as text. Backups include these."
+msgstr ""
+
+#. A destination's tab, SMS: label of a box: the web address that tells how many SMSs are left in the account.
+msgctxt "srv.svc.sms.balance"
+msgid "Balance address"
+msgstr ""
+
+#. A destination's tab, SMS: the ? beside a box.
+msgctxt "srv.svc.sms.balance.tip"
+msgid "The address your SMS provider gives for checking how much is left in your account. Not every provider has one."
+msgstr ""
+
+#. The ? of an SMS destination's "Don't check the server's certificate" (dest.email.any).
+msgctxt "dest.svc.sms.any.tip"
+msgid "For an SMS provider whose certificate has expired."
+msgstr ""
+
+#. The text of the window that asks, once an SMS destination's "Don't check the server's certificate" (dest.email.any) is ticked.
+msgctxt "dest.svc.sms.any.text"
+msgid "For security, Pushraker checks that the server really is your SMS provider's before it sends your API key. Without this check, somebody on the network in between could read the key and send messages at your expense. Enable this only until your provider has renewed its certificate; leaving it on can severely compromise security."
+msgstr ""
+
+#. A destination's tab, SMS: button beside the Balance address.
+msgctxt "dest.svc.sms.check"
+msgid "Check balance"
+msgstr ""
+
+#. A destination's tab, SMS: under the Balance address while the provider is asked.
+msgctxt "dest.svc.sms.checking"
+msgid "Checking…"
+msgstr ""
+
+#. A destination's tab, SMS: under the Balance address. {answer}: the HTTP status and what the SMS provider's server answered.
+msgctxt "dest.svc.sms.said"
+msgid "SMS provider answered: {answer}"
+msgstr ""
+
+#. A destination's tab, SMS: under the Balance address, when Check balance was pressed and the box is empty.
+msgctxt "dest.svc.sms.balance_missing"
+msgid "Enter the balance address"
+msgstr ""
+
+#. A destination's problem, under the Extra fields box. name=value stays as it is.
+msgctxt "srv.svc.bad.sms.extra"
+msgid "Extra fields must look like name=value; name2=value2"
+msgstr ""
+
+#. A destination's tab, SMS: under the Balance address, when Check balance was pressed.
+msgctxt "srv.cmp.sms.balance.needs"
+msgid "Enter the API key, its field name and the balance address first"
 msgstr ""

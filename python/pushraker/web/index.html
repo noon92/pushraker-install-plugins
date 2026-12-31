@@ -296,7 +296,7 @@
     /* Standalone: Pushraker, then the printers as accordions */
     a.tb-tab { text-decoration: none; display: block; }
     /* An update of Pushraker is available: an arrow left of About, and of
-       the line of an open tab. Nothing moves for it (the owner, 26 Dec) */
+       the line of an open tab. Nothing moves for it (decided on 26 Dec) */
     .tb-tab:has(> .tb-new) { position: relative; }
     .tb-new { position: absolute; inset-inline-start: -17px; top: 50%; transform: translateY(-50%); line-height: 0; color: var(--accent); }
     .tb-new svg { width: 10px; height: 12px; fill: none; stroke: currentColor; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
@@ -766,6 +766,8 @@
        opens the method's explanation (hover on a computer, tap on a phone) */
     .nt-eta { background: var(--item); border-radius: 6px; padding: 10px 12px; margin-bottom: 12px; position: relative; }
     .nt-eta .nt-eta-lbl { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+    .nt-eta-note { font-size: 12px; color: var(--muted); margin-top: 8px; }
+    .nt-eta-note:empty { display: none; }
     .nt-eta-opts { display: flex; flex-wrap: wrap; gap: 4px 18px; align-items: center; }
     .nt-eta-opts label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; color: #fff; white-space: nowrap; position: relative; font-size: 14px; }
     .nt-eta-opts input[type=radio] { accent-color: var(--accent); width: 16px; height: 16px; margin: 0; cursor: pointer; }
@@ -1079,6 +1081,16 @@
         .nt-table.st-single td.nt-data { border-radius: 0; padding-bottom: 8px; }
         .nt-table.st-single td.nt-col-push { grid-column: 3; grid-row: 1; padding-block: 0; padding-inline: 4px 10px; border-radius: 0; border-start-end-radius: 6px; border-end-end-radius: 6px; display: flex; align-items: center; }
         .nt-table.st-single .st-one .st-name { display: inline; }
+        /* Progress: its percentages are a row of their own, under Edit too */
+        .nt-table tr[data-row=progress] { background: var(--item); border-radius: 6px; }
+        .nt-table tr[data-row=progress].nt-chg { box-shadow: inset calc(3px * var(--way)) 0 0 var(--accent); }
+        .nt-table tr[data-row=progress] td:first-child, .nt-table tr[data-row=progress] .nt-cell { display: contents; }
+        .nt-table tr[data-row=progress] .nt-head { display: block; min-width: 0; align-self: center; grid-column: 1; grid-row: 1 / span 2; padding: 8px 3px 4px; padding-inline-start: 8px; }
+        /* ...and Prints over, where it doesn't fit beside Edit on one line */
+        .nt-table tr.nt-over-own .nt-head { display: contents; }
+        .nt-table tr.nt-over-own .nt-top { display: block; min-width: 0; align-self: center; grid-column: 1; grid-row: 1 / span 2; padding: 8px 3px; padding-inline-start: 8px; }
+        .nt-table tr.nt-over-own .nt-over { grid-column: 1 / -1; grid-row: 3; margin: 0; padding-block: 0 4px; padding-inline: 34px 8px; }
+        .nt-table tr[data-row=progress] .nt-marks { grid-column: 1 / -1; grid-row: 4; margin: 0; padding-block: 0 8px; padding-inline: 34px 8px; }
         .dt th.c, .dt td.c { width: 96px; }
         .dt td, .dt th { padding-inline: 6px; }
         .dt th.ch { text-align: center; }
@@ -1152,6 +1164,10 @@
     .bu-row { display: grid; grid-template-columns: 132px minmax(0, 1fr) 36px; gap: 8px; align-items: center; }
     .bu-name { border: 1px solid #5a5a5a; border-radius: 6px; background: #1b1b1b; padding: 0 6px; font-size: 12px; white-space: nowrap; overflow: hidden; height: 36px; display: flex; align-items: center; justify-content: center; box-sizing: border-box; min-width: 0; }
     .bu-box { display: flex; align-items: center; height: 36px; box-sizing: border-box; background: var(--item); border: 1px solid #555; border-radius: 6px; overflow: hidden; min-width: 0; }
+    /* beside "Don't check the server's certificate", while it is ticked */
+    .nt-any-warn { display: none; color: var(--error); font-weight: 700; }
+    input:checked ~ .nt-any-warn { display: inline; }
+    #nt-email-any.nt-live-bad { outline: 2px solid var(--error); outline-offset: 1px; }
     .bu-box:has(input.nt-live-bad) { outline: 2px solid var(--error); }
     .bu-box input.nt-live-bad { outline: none; }
     .bu-box:focus-within, .bu-cname:focus-within { border-color: var(--accent); }
@@ -1495,7 +1511,7 @@
             <div class="nt-section">[[t:gen.dest]]<a class="nt-guide" href="https://github.com/noon92/pushraker/blob/main/docs/destinations.md#which-notifications-go-where" target="_blank" rel="noopener">[[t:gen.dest.guide]]</a></div>
             <table class="dt" id="gd-table"></table>
         </div>
-        <div class="nt-eta" id="nt-eta"><div class="nt-eta-lbl">[[t:gen.eta]]</div><div class="nt-eta-opts" id="nt-eta-opts"></div></div>
+        <div class="nt-eta" id="nt-eta"><div class="nt-eta-lbl">[[t:gen.eta]]</div><div class="nt-eta-opts" id="nt-eta-opts"></div><div class="nt-eta-note" id="nt-eta-note"></div></div>
         <div class="nt-field nt-mutecodes" id="nt-mute-codes-field" style="display:none">
             <label for="nt-mute-codes">[[t:gen.mute_codes]] <button type="button" class="nt-i pr-info" data-info="[[t:gen.mute_codes.tip]]" aria-label="[[t:gen.mute_codes.about]]">?</button></label>
             <input class="nt-input" id="nt-mute-codes" autocomplete="off" spellcheck="false" autocapitalize="characters">
@@ -1564,7 +1580,7 @@
             <div class="nt-field">
                 <label for="ds-type">[[t:dest.type]] <button type="button" class="nt-i pr-info" id="ds-type-info" data-info="" aria-label="[[t:dest.type.about]]" hidden>?</button></label>
                 <select class="nt-input" id="ds-type"></select>
-                <div id="ds-type-warn"><div class="nt-hint" id="nt-provider-hint"></div><div class="nt-warn" id="nt-topic-warn" style="display:none"></div></div>
+                <div id="ds-type-warn"><div class="nt-hint" id="nt-provider-hint"></div><div class="nt-warn" id="nt-topic-warn" style="display:none"></div><div class="nt-hint" id="nt-found"></div></div>
             </div>
             <div class="nt-field">
                 <label for="ds-name">[[t:dest.name]] <button type="button" class="nt-i pr-info" data-info="[[t:dest.name.tip]]" aria-label="[[t:dest.name.about]]">?</button></label>
@@ -1602,7 +1618,7 @@
             <div class="nt-field">
                 <label for="nt-po-user">[[t:dest.pushover.user]] <button type="button" class="nt-i pr-info" data-from="tip-po-user" aria-label="[[t:gen.js1.about]]">?</button></label>
                 <input class="nt-input" id="nt-po-user" autocomplete="off" spellcheck="false">
-                <div class="nt-hint" id="tip-po-user" hidden>[[t:dest.pushover.user_hint.before]] <a href="https://pushover.net" target="_blank">Pushover</a> [[t:dest.pushover.user_hint.after]]</div>
+                <div class="nt-hint" id="tip-po-user" hidden>[[t:dest.pushover.user_hint.before]] <a href="https://pushover.net" target="_blank">pushover.net</a>[[t:dest.pushover.user_hint.after]]</div>
             </div>
             <div class="nt-field">
                 <label for="nt-po-token">[[t:dest.pushover.token]] <button type="button" class="nt-i pr-info" data-from="tip-po-token" aria-label="[[t:gen.js1.about]]">?</button></label>
@@ -1610,7 +1626,7 @@
                     <input class="nt-input" id="nt-po-token" type="password" autocomplete="new-password" spellcheck="false">
                     <button type="button" class="btn btn-secondary" data-toggle="nt-po-token">[[t:dest.pushover.show]]</button>
                 </div>
-                <div class="nt-hint" id="tip-po-token" hidden>[[t:dest.pushover.token_hint]]</div>
+                <div class="nt-hint" id="tip-po-token" hidden>[[t:dest.pushover.token_hint.before]] <a href="https://pushover.net/apps/build" target="_blank">pushover.net/apps/build</a>[[t:dest.pushover.token_hint.after]]</div>
             </div>
             <div class="nt-field">
                 <label for="nt-po-device">[[t:dest.pushover.device]]</label>
@@ -1662,12 +1678,17 @@
                 <div class="nt-hint" id="tip-dc-mention" hidden>[[t:dest.discord.mention_hint]]</div>
             </div>
         </div>
-        <!-- Slack, Matrix, Signal... and any Apprise address: one form, its
+        <!-- Slack, Matrix, Signal...: one form, its
              boxes and their names by type (meta.services, services.py) -->
         <div class="nt-grid" id="nt-svc">
             <div class="nt-field">
                 <label for="nt-sv-server"><span class="nt-sv-l"></span> <button type="button" class="nt-i pr-info" data-info="" aria-label="[[t:dest.svc.about]]">?</button></label>
                 <input class="nt-input" id="nt-sv-server" autocomplete="off" spellcheck="false">
+                <label class="nt-chk" id="nt-sv-any-wrap" style="margin-top:8px;display:none;gap:6px;flex-wrap:wrap;align-items:center"><input type="checkbox" id="nt-sv-any"> [[t:dest.email.any]] <button type="button" class="nt-i pr-info" data-info="[[t:dest.svc.sms.any.tip]]" data-guide="sms-certificate" aria-label="[[t:gen.js1.about]]">?</button> <strong class="nt-any-warn">[[t:dest.email.any.warn]]</strong></label>
+            </div>
+            <div class="nt-field">
+                <label for="nt-sv-format"><span class="nt-sv-l"></span> <button type="button" class="nt-i pr-info" data-info="" aria-label="[[t:dest.svc.about]]">?</button></label>
+                <select class="nt-input" id="nt-sv-format"><option value="json">[[t:dest.svc.sms.json]]</option><option value="form">[[t:dest.svc.sms.form]]</option></select>
             </div>
             <div class="nt-field">
                 <label for="nt-sv-user"><span class="nt-sv-l"></span> <button type="button" class="nt-i pr-info" data-info="" aria-label="[[t:dest.svc.about]]">?</button></label>
@@ -1684,6 +1705,38 @@
             <div class="nt-field">
                 <label for="nt-sv-mention"><span class="nt-sv-l"></span> <button type="button" class="nt-i pr-info" data-info="" aria-label="[[t:dest.svc.about]]">?</button></label>
                 <input class="nt-input" id="nt-sv-mention" autocomplete="off" spellcheck="false">
+            </div>
+            <div class="nt-field">
+                <label for="nt-sv-sender-name"><span class="nt-sv-l"></span> <button type="button" class="nt-i pr-info" data-info="" aria-label="[[t:dest.svc.about]]">?</button></label>
+                <input class="nt-input" id="nt-sv-sender-name" maxlength="64" autocomplete="off" autocapitalize="off" spellcheck="false">
+            </div>
+            <div class="nt-field">
+                <label for="nt-sv-key-name"><span class="nt-sv-l"></span> <button type="button" class="nt-i pr-info" data-info="" aria-label="[[t:dest.svc.about]]">?</button></label>
+                <input class="nt-input" id="nt-sv-key-name" maxlength="64" autocomplete="off" autocapitalize="off" spellcheck="false">
+            </div>
+            <div class="nt-field">
+                <label for="nt-sv-to-name"><span class="nt-sv-l"></span> <button type="button" class="nt-i pr-info" data-info="" aria-label="[[t:dest.svc.about]]">?</button></label>
+                <input class="nt-input" id="nt-sv-to-name" maxlength="64" autocomplete="off" autocapitalize="off" spellcheck="false">
+            </div>
+            <div class="nt-field">
+                <label for="nt-sv-text-name"><span class="nt-sv-l"></span> <button type="button" class="nt-i pr-info" data-info="" aria-label="[[t:dest.svc.about]]">?</button></label>
+                <input class="nt-input" id="nt-sv-text-name" maxlength="64" autocomplete="off" autocapitalize="off" spellcheck="false">
+            </div>
+            <div class="nt-field">
+                <label for="nt-sv-parts"><span class="nt-sv-l"></span> <button type="button" class="nt-i pr-info" data-info="" aria-label="[[t:dest.svc.about]]">?</button></label>
+                <select class="nt-input" id="nt-sv-parts"></select>
+            </div>
+            <div class="nt-field">
+                <label for="nt-sv-extra"><span class="nt-sv-l"></span> <button type="button" class="nt-i pr-info" data-info="" aria-label="[[t:dest.svc.about]]">?</button></label>
+                <input class="nt-input" id="nt-sv-extra" maxlength="500" autocomplete="off" autocapitalize="off" spellcheck="false">
+            </div>
+            <div class="nt-field">
+                <label for="nt-sv-balance"><span class="nt-sv-l"></span> <button type="button" class="nt-i pr-info" data-info="" aria-label="[[t:dest.svc.about]]">?</button></label>
+                <div class="nt-inline">
+                    <input class="nt-input" id="nt-sv-balance" maxlength="500" autocomplete="off" autocapitalize="off" spellcheck="false">
+                    <button type="button" class="btn btn-secondary" id="nt-sv-balance-check">[[t:dest.svc.sms.check]]</button>
+                </div>
+                <div class="nt-hint" id="nt-sv-balance-said" role="status" style="overflow-wrap:anywhere"></div>
             </div>
         </div>
         <div class="nt-grid" id="nt-ntfy">
@@ -1765,6 +1818,7 @@
                     <option value="ssl">[[t:dest.email.ssl]]</option>
                     <option value="none">[[t:dest.email.none]]</option>
                 </select>
+                <label class="nt-chk" id="nt-email-any-wrap" style="margin-top:8px;display:none;gap:6px;flex-wrap:wrap;align-items:center"><input type="checkbox" id="nt-email-any"> [[t:dest.email.any]] <button type="button" class="nt-i pr-info" data-info="[[t:dest.email.any.tip]]" data-guide="own-mail-server" aria-label="[[t:gen.js1.about]]">?</button> <strong class="nt-any-warn">[[t:dest.email.any.warn]]</strong></label>
             </div>
             <div class="nt-field">
                 <label for="nt-email-username">[[t:dest.email.username]]</label>
@@ -1923,7 +1977,7 @@
     </div>
     <div class="tb-panel" data-panel="about" role="tabpanel">
         <div class="nt-section">[[t:about.title]]</div>
-        <p class="ab-p"><b>Pushraker</b> <span id="ab-ver"></span> · <a href="https://github.com/noon92/pushraker" target="_blank" rel="noopener">GitHub</a> · <a href="https://github.com/noon92/pushraker/blob/main/docs/guide.md" target="_blank" rel="noopener">[[t:about.guide]]</a><br><span id="ab-res"></span> · <a href="https://ko-fi.com/noon_" target="_blank" rel="noopener">[[t:about.support]]</a></p>
+        <p class="ab-p"><b>Pushraker</b> <span id="ab-ver"></span> · <a href="https://github.com/noon92/pushraker" target="_blank" rel="noopener">GitHub</a> · <a href="https://github.com/noon92/pushraker/blob/main/docs/guide.md" target="_blank" rel="noopener">[[t:about.guide]]</a><br><span id="ab-res"></span></p>
         <div class="nt-section" id="up-sec" style="margin-top:24px">[[t:about.updates]]<a class="nt-guide" href="https://github.com/noon92/pushraker/blob/main/docs/updates.md" target="_blank" rel="noopener">[[t:about.updates.guide]]</a></div>
         <div class="bk-row up-row"><button type="button" class="btn btn-secondary" id="up-check" hidden>[[t:about.updates.check]]</button><button type="button" class="btn btn-secondary" id="up-go" hidden></button><span class="bk-status" id="up-status"></span><progress id="up-bar" max="100" value="0" hidden></progress></div>
         <p class="ab-p" id="up-text" hidden></p>
@@ -3156,8 +3210,7 @@ window.Restore = {
                 if (base === null) base = b;
                 // Standalone: its own sign-in ran out, not Moonraker's key
                 if (r.status === 401 && Array.isArray(window.PUSHRAKER_PRINTERS)) {
-                    location.href = '/login?next=' + encodeURIComponent(location.pathname);
-                    throw new Error(T('save.js1.signed_out'));
+                    throw new Error(signedOut());
                 }
                 if (status === 401 || status === 403) { const e = new Error(T('save.js1.api_key')); e.auth = true; throw e; }
                 if (!r.ok || failed) {
@@ -3188,8 +3241,10 @@ window.Restore = {
             if (leftLink) { leftLink.classList.add('pr-left'); leftLink.tabIndex = 0; row.prepend(leftLink); }
             yes.className = 'btn ' + (green ? 'btn-keep' : 'btn-discard');
             if (!no.dataset.label) no.dataset.label = no.textContent;
-            no.className = 'btn ' + (green || noLabel ? 'btn-secondary' : 'btn-keep');
-            no.textContent = noLabel || (green ? T('save.js1.confirm.cancel') : no.dataset.label);
+            // (noLabel: a grey button's words; {keep: words}: the green one's)
+            const keep = noLabel && noLabel.keep;
+            no.className = 'btn ' + (green || noLabel && !keep ? 'btn-secondary' : 'btn-keep');
+            no.textContent = keep || noLabel || (green ? T('save.js1.confirm.cancel') : no.dataset.label);
             el('pr-danger-title').textContent = title;
             el('pr-danger-text').textContent = text;
             el('pr-danger-text').style.display = text ? '' : 'none';
@@ -3644,7 +3699,7 @@ window.Restore = {
                     `<option value="${n}"${n === state.upcoming_pause_layers ? ' selected' : ''}>${n}</option>`).join('')}</select>` })}</span>`
                 : '';
             const marks = meta.id === 'progress'
-                ? `<span class="nt-sub">${(state.meta.progress_marks || [25, 50, 75]).map(m =>
+                ? `<span class="nt-sub nt-over">${slots(TH('stock.js1.progress.over'), { minutes: `<input class="nt-input nt-layer nt-deg" id="nt-progress-over" style="width:48px" type="number" min="0" max="9999" inputmode="numeric" value="${esc(state.progress_over)}">` })}${infoButton(T('stock.js1.progress.over_tip'))}</span></span><span class="nt-sub nt-marks">${(state.meta.progress_marks || [25, 50, 75]).map(m =>
                     `<label class="nt-pm"><input type="checkbox" id="nt-pm-${m}"${progressMarks().includes(m) ? ' checked' : ''} aria-label="${TH('stock.js1.progress.mark', { percent: m })}"><input class="nt-input nt-layer nt-deg" id="nt-pv-${m}" type="number" min="1" max="99" inputmode="numeric" value="${esc(progressValues()[m])}" aria-label="${TH('stock.js1.progress.percent')}"> %</label>`).join('')}</span>${state.meta.one_message ? `<span class="nt-sub"><label><input type="checkbox" id="nt-progress-update"${state.progress_update ? ' checked' : ''}> ${TH('stock.js1.progress.update')}</label> ${infoButton(T('stock.js1.progress.update_tip'))}</span>` : ''}`
                 : '';
             const report = meta.id === 'status_report'
@@ -3668,7 +3723,7 @@ window.Restore = {
             // (the words beside the list are the notification's name)
             const layerName = layer && slots(TH('stock.js1.layer.name').replace(/\{layer\}|[^\s{][^{]*[^\s{]|[^\s{]/g, m => m === '{layer}' ? m : `<span class="nt-name">${m}</span>`), { layer });
             return html + `<tr data-row="${meta.id}">
-                <td><div class="nt-cell"><span class="nt-icon">${meta.icon}</span>${layer ? layerName : `<span class="nt-name">${esc(mmuWord(meta.label))}</span>${infoButton(ROW_TIPS[meta.id])}`}${objects}${marks}${driver}${bed}${recon}${dryer}${disk}${upcoming}${report}${updates}${calib}</div></td>
+                <td><div class="nt-cell">${marks ? '<span class="nt-head"><span class="nt-top">' : ''}<span class="nt-icon">${meta.icon}</span>${layer ? layerName : `<span class="nt-name">${esc(mmuWord(meta.label))}</span>${infoButton(ROW_TIPS[meta.id])}`}${objects}${marks ? '</span>' : ''}${marks}${driver}${bed}${recon}${dryer}${disk}${upcoming}${report}${updates}${calib}</div></td>
                 <td class="nt-data"><span class="nt-dim">${editButton(meta.id)}</span></td>
                 <td class="nt-c nt-col-push" data-st="${meta.id}"></td>
             </tr>`;
@@ -3676,6 +3731,7 @@ window.Restore = {
         // Pushraker's own notifications: in Pushraker › General (the same
         // for every printer), the rest here
         el('nt-rows').innerHTML = state.meta.rows.filter(m => !UNIVERSAL_ROWS.includes(m.id) && !m.plugin).map(rowHtml).join('');
+        overWatch();
         group = 'pushraker';
         el('nt-prows').innerHTML = state.meta.rows.filter(m => UNIVERSAL_ROWS.includes(m.id)).map(rowHtml).join('');
         el('nt-pnotes').style.display = el('nt-prows').children.length ? '' : 'none';
@@ -3803,6 +3859,7 @@ window.Restore = {
         const chosen = state.time_left || def;
         el('nt-eta-opts').innerHTML = methods.map(m =>
             `<label><input type="radio" name="nt-time" value="${esc(m.id)}"${m.id === chosen ? ' checked' : ''}> ${esc(m.label)}${m.id === def ? ` <span class="nt-eta-def">${TH('gen.js1.time.default')}</span>` : ''} <button type="button" class="nt-i" data-tip="${esc(m.id)}" aria-label="${slots(TH('gen.js1.time.about'), { method: esc(m.label) })}">?</button><div class="nt-tip" data-tip-for="${esc(m.id)}"><b>${esc(m.label)}</b> — ${esc(m.help)} <code>{{ job.time.remaining.${esc(m.id)} }}</code></div></label>`).join('');
+        el('nt-eta-note').textContent = state.meta.time_note || '';
         const tips = el('nt-eta-opts');
         const closeTips = () => { tips.querySelectorAll('.nt-tip.open').forEach(t => t.classList.remove('open')); tips.querySelectorAll('.nt-i.on').forEach(i => i.classList.remove('on')); };
         tips.querySelectorAll('.nt-i').forEach(b => {
@@ -6350,7 +6407,7 @@ window.Restore = {
             discord: T('edit.js1.prio.discord'),
             discord_dm: T('edit.js1.prio.discord_dm'),
             pushover: T('edit.js1.prio.pushover')
-        }[t])).concat([['matrix', 'homeassistant', 'bark'], ['slack'], ['signal', 'apprise']].map((g, i) => {
+        }[t])).concat([['matrix', 'homeassistant', 'bark'], ['slack'], ['signal', 'sms']].map((g, i) => {
             const names = g.filter(t => types.has(t)).map(t => svcOf(t).label).join(', ');
             return !names ? '' : i === 0 ? T('edit.js1.prio.quiet', { names }) : i === 1 ? T('edit.js1.prio.mention', { names }) : T('edit.js1.prio.none', { names });
         })).filter((x, i, a) => x && a.indexOf(x) === i).join(' ');
@@ -6991,6 +7048,24 @@ window.Restore = {
     }
     // The Send to column: one destination, its checkbox under its name;
     // several, a drop-down of checkboxes
+    // Progress on a phone: "Prints over ... minutes" goes on a line of its own
+    // under Edit where it would wrap beside it (.nt-over-own)
+    const overLook = new ResizeObserver(() => {
+        const tr = el('nt-rows').querySelector('tr[data-row="progress"]');
+        const over = tr && tr.querySelector('.nt-over'), edit = tr && tr.querySelector('td.nt-data');
+        if (!over || !tr.offsetWidth) return;
+        const words = document.createRange();
+        words.selectNodeContents(over);
+        over.style.cssText = 'white-space: nowrap; width: max-content';
+        const needs = words.getBoundingClientRect().width + 34 + 13;
+        over.style.cssText = '';
+        const a = tr.getBoundingClientRect(), b = edit.getBoundingClientRect();
+        tr.classList.toggle('nt-over-own', needs > Math.max(b.left - a.left, a.right - b.right));
+    });
+    function overWatch() {
+        overLook.disconnect();
+        el('nt-rows').querySelectorAll('tr[data-row="progress"], tr[data-row="progress"] > :is(.nt-data, .nt-col-push)').forEach(e => overLook.observe(e));
+    }
     function stHeads() {
         const live = liveDests();
         document.querySelectorAll('.nt-st-h').forEach(th => { th.textContent = live.length === 1 ? live[0].name : T('dest.js2.sendto.head'); });
@@ -7149,7 +7224,10 @@ window.Restore = {
         const optional = CHANNEL_OPTIONAL.includes(d.type);
         inp.setAttribute('aria-label', placeholder || label);
         inp.placeholder = optional ? T('dest.js2.chan.optional') : (placeholder || label);
-        inp.value = pg.chan[d.id] || '';
+        // (a phone number always has its country code: the + is there, and stays)
+        const plus = d.type === 'sms' ? '+' : '';
+        inp.value = pg.chan[d.id] || plus;
+        if (plus) { inp.inputMode = 'tel'; inp.dir = 'ltr'; }
         inp.spellcheck = false;
         inp.autocomplete = 'off';
         if (d.type === 'email') { inp.type = 'email'; inp.multiple = true; inp.name = 'email'; inp.autocomplete = 'email'; ['data-1p-ignore', 'data-bwignore'].forEach(a => inp.setAttribute(a, '')); inp.setAttribute('data-lpignore', 'true'); inp.setAttribute('data-form-type', 'other'); }
@@ -7157,7 +7235,12 @@ window.Restore = {
         inp.dataset.chanDest = d.id;
         inp.dataset.chanOf = pg.sys ? '*system' : (pg.name || '');
         inp.oninput = () => {
-            const v = inp.value.trim();
+            if (plus && !/^\+(?!\+)/.test(inp.value)) {
+                const at = inp.selectionStart, was = inp.value;
+                inp.value = '+' + was.trim().replace(/^\++/, '').replace(/^([^+,]*)\+/, '$1');
+                inp.setSelectionRange(Math.max(1, at + inp.value.length - was.length), Math.max(1, at + inp.value.length - was.length));
+            }
+            const v = inp.value.trim() === plus ? '' : inp.value.trim();
             if (pg.sys && !v) delete pg.chan[d.id];
             else pg.chan[d.id] = v;
             if (pg.sys) delete sysFollow[d.id];
@@ -7171,7 +7254,7 @@ window.Restore = {
             w.insertAdjacentHTML('beforeend', infoButton(chanTip(d.type)));
             cell.append(w);
         } else cell.append(inp);
-        Fields.mark(inp, chanBadSet.get(d.id + '|' + inp.dataset.chanOf) || chanSavedBad(pg, d, inp.value));
+        Fields.mark(inp, chanBadSet.get(d.id + '|' + inp.dataset.chanOf) || chanSavedBad(pg, d, inp.value === plus ? '' : inp.value));
     }
     // Disk almost full: "500 MB" or "5%". The box shows the limit that is
     // used; nothing is stored for this disk's own (2 % of it), which no
@@ -7196,19 +7279,20 @@ window.Restore = {
         return !p ? text.trim() : p.v === String(diskAuto()) ? '' : p.v;
     }
     // A setting (its pushraker.conf name) and the field it is set in
-    const FIELD_INPUT = Object.assign({ picture_turn: 'nt-turn', driver_temp: 'nt-driver-hot', bed_cool_temp: 'nt-bed-cool', reconnect_minutes: 'nt-reconnect', dryer_humidity: 'nt-dryer-humidity', mmu_humidity: 'nt-mmu-humidity', disk_limit: 'nt-disk-full', upcoming_pause_layers: 'nt-upcoming-layers', report_interval: 'nt-report-interval', maintenance_repeat_days: 'nt-maint-days', maintenance_repeat_times: 'nt-maint-times', update_times: 'nt-upd-times', update_days: 'nt-upd-days', update_notify: 'nt-upd-notify', update_ignore: 'nt-upd-ignore', mute_codes: 'nt-mute-codes', cost_currency: 'co-currency', cost_watts: 'co-watts', cost_kwh: 'co-kwh', layers_complete: 'nt-layers', email_port: 'nt-email-port', filament_low_percent: 'nt-fl-percent' }, { name: 'nt-name', remote_host: 'nt-remote-host', console: 'nt-console', mainsail_link: 'nt-mainsail-link', filament_low_grams: 'nt-fl-grams',
+    const FIELD_INPUT = Object.assign({ picture_turn: 'nt-turn', driver_temp: 'nt-driver-hot', bed_cool_temp: 'nt-bed-cool', reconnect_minutes: 'nt-reconnect', dryer_humidity: 'nt-dryer-humidity', mmu_humidity: 'nt-mmu-humidity', disk_limit: 'nt-disk-full', upcoming_pause_layers: 'nt-upcoming-layers', report_interval: 'nt-report-interval', progress_over: 'nt-progress-over', maintenance_repeat_days: 'nt-maint-days', maintenance_repeat_times: 'nt-maint-times', update_times: 'nt-upd-times', update_days: 'nt-upd-days', update_notify: 'nt-upd-notify', update_ignore: 'nt-upd-ignore', mute_codes: 'nt-mute-codes', cost_currency: 'co-currency', cost_watts: 'co-watts', cost_kwh: 'co-kwh', layers_complete: 'nt-layers', email_port: 'nt-email-port', filament_low_percent: 'nt-fl-percent' }, { name: 'nt-name', remote_host: 'nt-remote-host', console: 'nt-console', mainsail_link: 'nt-mainsail-link', filament_low_grams: 'nt-fl-grams',
         server: 'nt-server', email_host: 'nt-email-host', email_from: 'nt-email-from', email_username: 'nt-email-username', email_password: 'nt-email-password',
         gotify_server: 'nt-gt-server', pushover_user: 'nt-po-user', webhook_url: 'nt-wh-url',
-        service_server: 'nt-sv-server', service_user: 'nt-sv-user', service_mention: 'nt-sv-mention' });
-    const DEST_FIELDS_BAD = ['server', 'email_host', 'email_from', 'email_username', 'email_password', 'email_port', 'gotify_server', 'pushover_user', 'webhook_url', 'service_server', 'service_user', 'service_mention'];
+        service_server: 'nt-sv-server', service_user: 'nt-sv-user', service_mention: 'nt-sv-mention', service_sender_name: 'nt-sv-sender-name', service_key_name: 'nt-sv-key-name', service_to_name: 'nt-sv-to-name', service_text_name: 'nt-sv-text-name', service_extra: 'nt-sv-extra', service_balance: 'nt-sv-balance' });
+    const DEST_FIELDS_BAD = ['server', 'email_host', 'email_from', 'email_username', 'email_password', 'email_port', 'gotify_server', 'pushover_user', 'webhook_url', 'service_server', 'service_user', 'service_mention', 'service_sender_name', 'service_key_name', 'service_to_name', 'service_text_name', 'service_extra', 'service_balance'];
     // A refused save: the fields the server named, outlined until they are
     // changed (a destination's own: once it is opened, loadDest)
     let destBadLater = [];
     const PROBLEM_INPUT = { name: 'ds-name', auth: 'nt-auth', username: 'nt-username', telegram_chat: 'nt-tg-chat',
         discord_mention: 'nt-dc-mention', discord_user: 'nt-dc-user', pushover_device: 'nt-po-device',
-        email_security: 'nt-email-security' };
+        email_security: 'nt-email-security', email_check_certificate: 'nt-email-any' };
     // The box of a destination's setting
-    const destBox = (type, field) => el(field === 'secret' ? secretBox(type) : PROBLEM_INPUT[field] || (DEST_FIELDS_BAD.includes(field) && FIELD_INPUT[field]) || '');
+    // (a mail provider's has no checkbox: at its server then)
+    const destBox = (type, field) => el(field === 'email_check_certificate' && !emailAny() ? 'nt-email-host' : field === 'secret' ? secretBox(type) : PROBLEM_INPUT[field] || (DEST_FIELDS_BAD.includes(field) && FIELD_INPUT[field]) || '');
     function outlineProblem(pb, printer) {
         for (const p of (pb && (pb.problems || [pb])) || []) {
             if (!p.field) continue;
@@ -7262,7 +7346,7 @@ window.Restore = {
         if (v) { ch[id] = v; sysFollow[id] = of; } else { delete ch[id]; delete sysFollow[id]; }
         document.querySelectorAll('input[data-chan-of="*system"]').forEach(i => {
             if (i.dataset.chanDest !== id) return;
-            i.value = v;
+            i.value = v || ((dests.find(d => d.id === id) || {}).type === 'sms' ? '+' : '');
             if (v) Fields.mark(i, '');
         });
         if (v) chanBadSet.delete(id + '|*system');
@@ -7488,9 +7572,9 @@ window.Restore = {
     // Where each guide section lives (the docs are several pages); any
     // other name is a section of guide.md. A new one goes here too: every
     // address and its heading are checked by tests/test_doc_links.py
-    const GUIDE_AT = { 'preview-conditions': 'templates.md#set-preview-conditions',
+    const GUIDE_AT = { 'own-mail-server': 'destinations.md#own-mail-server', 'sms-certificate': 'destinations.md#sms-certificate', 'preview-conditions': 'templates.md#set-preview-conditions',
         editor: 'templates.md#the-editor', 'writing-one': 'templates.md#writing-one',
-        images: 'templates.md#image',
+        images: 'templates.md#image', 'adding-support': 'adding-support.md',
         'custom-notifications': 'custom-notifications.md',
         'pushraker-values': 'values.md',
         'print-job-values': 'values.md#print-job-values',
@@ -7502,8 +7586,7 @@ window.Restore = {
         discord_dm: 'destinations.md#as-a-direct-message',
         email: 'destinations.md#email', webhook: 'destinations.md#webhook',
         slack: 'destinations.md#slack', matrix: 'destinations.md#matrix', signal: 'destinations.md#signal',
-        homeassistant: 'destinations.md#home-assistant', mqtt: 'destinations.md#mqtt', bark: 'destinations.md#bark',
-        apprise: 'destinations.md#other-apprise-address',
+        homeassistant: 'destinations.md#home-assistant', mqtt: 'destinations.md#mqtt', bark: 'destinations.md#bark', sms: 'destinations.md#sms',
         troubleshooting: 'troubleshooting.md#no-notifications-arrive', 'debug-logging': 'troubleshooting.md#debug-logging'
     };
     const guideHref = a => DOCS + (GUIDE_AT[a] || 'guide.md#' + a);
@@ -7538,7 +7621,7 @@ window.Restore = {
         homeassistant: T('dest.start.homeassistant'),
         mqtt: T('dest.start.mqtt'),
         bark: T('dest.start.bark'),
-        apprise: T('dest.start.apprise')
+        sms: T('dest.start.sms')
     };
     // (as it is saved, whatever is typed now)
     function destSet(d) {
@@ -7562,6 +7645,9 @@ window.Restore = {
         b.dataset.info = t ? t[0] : '';
         b.dataset.guide = t ? t[1] : '';
         el('ds-guide-link').href = guideHref(t ? t[1] : 'destinations');
+        // Whose the chat or user is that was found for it
+        const d = curDest();
+        el('nt-found').textContent = d && ((state.meta || {}).found || {})[d.id] || '';
         drawStart();
     }
 
@@ -7592,7 +7678,16 @@ window.Restore = {
         updateEmail();
     }
 
+    // Don't check the server's certificate: for a server of one's own, and
+    // only where there is a certificate
+    function emailAny() {
+        return el('nt-email-preset').value === 'other' && el('nt-email-security').value !== 'none';
+    }
+
     function updateEmail() {
+        // (without encryption it stays as it was, unseen)
+        if (el('nt-email-preset').value !== 'other') el('nt-email-any').checked = false;
+        el('nt-email-any-wrap').style.display = emailAny() ? 'flex' : 'none';
         const on = el('nt-email-enabled').checked;
         el('nt-email').style.display = on ? '' : 'none';
         const key = el('nt-email-preset').value;
@@ -8137,7 +8232,7 @@ window.Restore = {
         // As the destinations that are on show them: buttons (ntfy), links
         // in the text, or Pushover's one link
         const types = onTypes(), has = t => types.has(t);
-        el('nt-printer-url-i').dataset.info = !has('ntfy') && ['gotify', 'telegram', 'discord', 'discord_dm', 'email', 'slack', 'matrix', 'signal', 'apprise'].some(has)
+        el('nt-printer-url-i').dataset.info = !has('ntfy') && ['gotify', 'telegram', 'discord', 'discord_dm', 'email', 'slack', 'matrix', 'signal'].some(has)
             ? T('gen.js2.links.text')
             : !has('ntfy') && (has('pushover') || has('bark'))
                 ? T('gen.js2.links.pushover')
@@ -8396,7 +8491,7 @@ window.Restore = {
         renderTopicWarning();
         el('nt-ntfy').style.display = provider === 'ntfy' ? '' : 'none';
         // A limit stays on the page; the rest is in the ? by Type
-        el('nt-provider-hint').innerHTML = provider === 'gotify' ? '<div class="nt-public">' + TH('dest.js2.gotify.limit') + '</div>' : '';
+        el('nt-provider-hint').innerHTML = provider === 'gotify' ? TH('dest.js2.gotify.limit') : '';
         el('nt-pushover').style.display = provider === 'pushover' ? '' : 'none';
         el('nt-gotify').style.display = provider === 'gotify' ? '' : 'none';
         el('nt-gt-token').placeholder = savedSecret('gotify') ? T('dest.js2.saved.gotify') : '';
@@ -8417,22 +8512,31 @@ window.Restore = {
     // Slack, Matrix, Signal...: what the server says of each type (its
     // boxes, their names and tips), and the box of each setting
     const svcOf = t => ((state && state.meta && state.meta.services) || {})[t] || {};
-    const SVC_BOX = { service_server: 'nt-sv-server', service_user: 'nt-sv-user', secret: 'nt-sv-secret', service_mention: 'nt-sv-mention' };
+    const SVC_BOX = { service_server: 'nt-sv-server', service_user: 'nt-sv-user', secret: 'nt-sv-secret', service_mention: 'nt-sv-mention', service_format: 'nt-sv-format', service_parts: 'nt-sv-parts', service_sender_name: 'nt-sv-sender-name', service_key_name: 'nt-sv-key-name', service_to_name: 'nt-sv-to-name', service_text_name: 'nt-sv-text-name', service_extra: 'nt-sv-extra', service_balance: 'nt-sv-balance' };
+    // One SMS holds 160 Latin characters; each of several, 153
+    el('nt-sv-parts').innerHTML = [1, 2, 3, 4, 5].map(n => `<option value="${n}">${esc(T('dest.svc.sms.parts', { count: n, chars: n === 1 ? 160 : 153 * n }))}</option>`).join('');
+    // SMS: Don't check the server's certificate, only where there is one
+    // (with an http address it stays as it was, unseen)
+    function updateSvcAny() {
+        const d = curDest();
+        el('nt-sv-any-wrap').style.display = d && d.type === 'sms' && !/^http:/i.test(el('nt-sv-server').value.trim()) ? 'flex' : 'none';
+    }
     function updateService(type) {
         const svc = svcOf(type);
         el('nt-svc').style.display = svc.fields ? '' : 'none';
-        if (svc.warning) el('nt-provider-hint').innerHTML = '<div class="nt-public">' + esc(svc.warning) + '</div>';
+        if (svc.warning) el('nt-provider-hint').textContent = svc.warning;
         Object.keys(SVC_BOX).forEach(key => {
             const f = (svc.fields || []).find(x => x.key === key), input = el(SVC_BOX[key]), box = input.closest('.nt-field');
             box.hidden = !f;
             if (!f) return;
-            box.querySelector('.nt-sv-l').textContent = f.optional ? T('dest.svc.optional', { label: f.label }) : f.label;
+            box.querySelector('.nt-sv-l').textContent = f.optional && input.tagName !== 'SELECT' ? T('dest.svc.optional', { label: f.label }) : f.label;
             const info = box.querySelector('.pr-info');
             info.style.display = f.tip ? '' : 'none';
             info.dataset.info = f.tip;
             info.dataset.guide = type;
             input.placeholder = key === 'secret' && savedSecret(type) ? T('dest.svc.saved') : f.example;
         });
+        updateSvcAny();
         // A user name with a password (MQTT): the two on a line of their own
         el('nt-sv-user').closest('.nt-field').classList.toggle('nt-first', !el('nt-sv-secret').closest('.nt-field').hidden);
     }
@@ -8585,6 +8689,7 @@ window.Restore = {
         }
         // (its login is optional; a user name needs its password)
         if (d.type === 'mqtt') need(!has('service_user') || t.secret || (saved && !inTheClear(d)), 'nt-sv-secret', T('dest.js2.missing.mqtt.password'));
+        if (d.type === 'sms') need(!has('service_user') || has('service_sender_name'), 'nt-sv-sender-name', T('dest.svc.sms.sender_missing'));
         (svcOf(d.type).fields || []).forEach(f => need(f.optional || (f.key === 'secret' ? secret : has(f.key)), SVC_BOX[f.key], T('dest.svc.missing', { label: f.label })));
         return out;
     }
@@ -8601,8 +8706,27 @@ window.Restore = {
     const CHAN_FIELDS = ['topic', 'email_to', 'telegram_chat', 'discord_user', 'service_channel'];
     // One with only the System notifications' own: every printer's still go
     const sysProblem = d => !!d.problem && d.problem_field === 'system_channels';
-    // One of several recipients is wrong: the others get everything
+    // It is sent to all the same: one of several recipients is wrong (the
+    // others get everything), or its mail server's certificate wasn't trusted
+    // at the last email (certBad)
     const partOnly = d => !!(d.problem && d.problem_part);
+    const certBad = d => probs(d).find(p => p.field === 'email_check_certificate');
+    // After a Send Test: the accounts whose certificate isn't trusted now
+    // ({destination: text}; an older Pushraker says nothing of it)
+    function certNow(now) {
+        if (!now) return;
+        dests.forEach(d => {
+            const was = certBad(d);
+            if (!was === !now[d.id]) return;
+            const all = probs(d).filter(p => p !== was).concat(now[d.id] ? [{ field: 'email_check_certificate', message: now[d.id], part: true }] : []);
+            d.problems = all;
+            d.problem = all.length ? all[0].message : '';
+            d.problem_field = all.length ? all[0].field : '';
+            d.problem_part = !!all.length && all.every(p => p.part);
+            if (d === curDest()) destOutline(d);
+        });
+        renderDestNav();
+    }
     const chanProblem = d => !!(window.PUSHRAKER_PRINTER && d.problem && CHAN_FIELDS.includes(d.problem_field || ''));
     // Every printer whose own channel for this destination has a problem
     // (standalone): this one's, and each other printer's as last read
@@ -8672,7 +8796,8 @@ window.Restore = {
         ['ds-push', 'ds-webhook', 'ds-email'].forEach(id => Fields.clear(el(id)));
         if (!d) return;
         const done = new Set();
-        const mark = (box, text, still) => { if (box && !done.has(box)) { done.add(box); Fields.mark(box, text, { still }); } };
+        // (a checkbox: under its whole line, until it is ticked)
+        const mark = (box, text, still) => { if (box && !done.has(box)) { done.add(box); Fields.mark(box, text, box.type === 'checkbox' ? { still: () => !box.checked, at: box.closest('label') } : { still }); } };
         // (a server's address: the server's words, which have an example)
         const server = probs(d).find(p => p.field === 'service_server');
         destNeeds(d).filter(n => n.id !== 'nt-email-to').forEach(n => mark(el(n.id), n.id === SVC_BOX.service_server && server && d.type === (d._orig || {}).type ? server.message : n.text, () => curDest() === d && destNeeds(d).some(x => x.id === n.id)));
@@ -8683,8 +8808,9 @@ window.Restore = {
         });
     }
     const PUSH_KEYS = ['server', 'topic', 'auth', 'username', 'pushover_user', 'pushover_device', 'gotify_server',
-        'telegram_chat', 'discord_user', 'discord_mention', 'service_server', 'service_user', 'service_channel', 'service_mention'];
-    const EMAIL_KEYS = ['email_host', 'email_port', 'email_security', 'email_username', 'email_from', 'email_to'];
+        'telegram_chat', 'discord_user', 'discord_mention', 'service_server', 'service_user', 'service_channel', 'service_mention', 'service_format', 'service_parts', 'service_sender_name', 'service_key_name', 'service_to_name', 'service_text_name', 'service_extra', 'service_balance', 'service_check_certificate'];
+    const SMS_KEYS = ['service_sender_name', 'service_key_name', 'service_to_name', 'service_text_name', 'service_extra', 'service_balance'];
+    const EMAIL_KEYS = ['email_host', 'email_port', 'email_security', 'email_check_certificate', 'email_username', 'email_from', 'email_to'];
     // What Save & Apply sends for one: its kind's settings, a token only
     // when typed (empty keeps the saved one)
     function destPayload(d) {
@@ -8696,7 +8822,8 @@ window.Restore = {
         if (k === 'webhook' && t.webhook_url) o.webhook_url = t.webhook_url;
         return o;
     }
-    const destPayloads = () => dests.filter(d => !d._removed).map(destPayload);
+    // (one whose type was never chosen has nothing in it: left out)
+    const destPayloads = () => dests.filter(d => !d._removed && d.type).map(destPayload);
     // The form from a destination (sets values only: no events)
     // kept: as it is saved, so nothing is filled in that isn't in it
     function fillDest(d, kept) {
@@ -8732,6 +8859,11 @@ window.Restore = {
         el('nt-sv-server').value = d.service_server || '';
         el('nt-sv-user').value = d.service_user || '';
         el('nt-sv-mention').value = d.service_mention || '';
+        el('nt-sv-format').value = d.service_format || 'json';
+        el('nt-sv-parts').value = d.service_parts || '2';
+        el('nt-sv-any').checked = d.service_check_certificate === 'false';
+        el('nt-sv-balance-said').textContent = '';
+        SMS_KEYS.forEach(key => { el(SVC_BOX[key]).value = d[key] || ''; });
         Object.values(SECRET_BOX).concat('nt-sv-secret').forEach(id => { el(id).value = ''; });
         if (k === 'push' && t.secret) el(secretBox(d.type)).value = t.secret;
         el('nt-email-password').value = t.email_password || '';
@@ -8740,6 +8872,7 @@ window.Restore = {
         el('nt-email-host').value = d.email_host || '';
         el('nt-email-port').value = d.email_port === undefined ? 587 : d.email_port || '';
         el('nt-email-security').value = d.email_security || 'starttls';
+        el('nt-email-any').checked = d.email_check_certificate === 'false';
         el('nt-email-username').value = d.email_username || '';
         el('nt-email-from').value = d.email_from || '';
         el('nt-email-to').value = d.email_to || '';
@@ -8820,16 +8953,21 @@ window.Restore = {
                 pushover_user: v('nt-po-user'), pushover_device: v('nt-po-device'),
                 gotify_server: v('nt-gt-server').replace(/\/+$/, ''), telegram_chat: v('nt-tg-chat'),
                 discord_user: v('nt-dc-user'), discord_mention: v('nt-dc-mention').replace(/^@/, ''),
-                service_server: v('nt-sv-server').replace(/\/+$/, ''), service_user: v('nt-sv-user'),
-                service_mention: v('nt-sv-mention').replace(/^@/, '')
+                service_server: d.type === 'sms' ? v('nt-sv-server') : v('nt-sv-server').replace(/\/+$/, ''), service_user: v('nt-sv-user'),
+                service_mention: v('nt-sv-mention').replace(/^@/, ''),
+                service_format: d.type === 'sms' ? el('nt-sv-format').value : d.service_format || '',
+                service_parts: d.type === 'sms' ? el('nt-sv-parts').value : d.service_parts || '',
+                service_check_certificate: d.type === 'sms' && el('nt-sv-any').checked ? 'false' : ''
             });
+            SMS_KEYS.forEach(key => { d[key] = v(SVC_BOX[key]); });
         } else if (k === 'email') {
             // (a browser's box for addresses takes the spaces out of "a, b",
             // as earlier versions stored it: not a change)
             const to = v('nt-email-to'), was = d.email_to || '';
             Object.assign(d, {
                 email_host: v('nt-email-host'), email_port: /^\d+$/.test(v('nt-email-port')) ? Number(v('nt-email-port')) : 0,
-                email_security: el('nt-email-security').value, email_username: v('nt-email-username'),
+                email_security: el('nt-email-security').value,
+                email_check_certificate: el('nt-email-preset').value === 'other' && el('nt-email-any').checked ? 'false' : 'true', email_username: v('nt-email-username'),
                 email_from: v('nt-email-from'), email_to: to === was.replace(/\s*,\s*/g, ',') ? was : to
             });
         }
@@ -8893,10 +9031,11 @@ window.Restore = {
             // (a problem with this printer's channel: its stretch red only)
             const badIds = destMissing(d) ? [] : chanBadIds(d);
             // (only the System notifications' own: not red while a printer's go)
-            const missing = destMissing(d) || (partOnly(d) || chanProblem(d) || (sysProblem(d) && segs.some(s => s.used)) ? '' : d.problem) || '';
+            const cert = (certBad(d) || {}).message;
+            const missing = destMissing(d) || cert || (partOnly(d) || chanProblem(d) || (sysProblem(d) && segs.some(s => s.used)) ? '' : d.problem) || '';
             const off = destOff(d);
             segs.forEach(s => { s.bad = badIds.includes(s.id); });
-            const lineKey = d._removed ? '' : off ? 'turned off' : missing ? 'off' : segs.map(s => s.bad ? 'x' : s.used === null ? '-' : s.used ? '1' : '0').join('');
+            const lineKey = d._removed ? '' : off ? 'turned off' : missing ? 'off' + (cert || '') : segs.map(s => s.bad ? 'x' : s.used === null ? '-' : s.used ? '1' : '0').join('');
             // (className was just set: the line's class again each time)
             b.classList.toggle('ds-line', !!lineKey);
             if (b.dataset.name !== name || b.dataset.line !== lineKey) {
@@ -8907,7 +9046,7 @@ window.Restore = {
                 const n = segs.length || 1;
                 b.style.setProperty('--ds-line', off || missing ? '#e5484d' : 'linear-gradient(to bottom, '
                     + segs.map((s, i) => `${col(s)} ${(i * 100 / n).toFixed(2)}% ${((i + 1) * 100 / n).toFixed(2)}%`).join(', ') + ')');
-                b.title = !lineKey ? '' : off ? T('dest.off') : missing ? T('dest.js2.line.missing') : segs.map(destLineTip).join('\n');
+                b.title = !lineKey ? '' : off ? T('dest.off') : missing ? missing === cert ? cert : T('dest.js2.line.missing') : segs.map(destLineTip).join('\n');
             }
         });
         have.forEach(b => b.remove());
@@ -9063,6 +9202,9 @@ window.Restore = {
     // (dnChanged); its switch is stored at once (dnTurn)
     const DN_DAYS = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
     const DN_WHAT = ['lower', 'faults', 'off'];
+    // With the first two or alone: Dark mode, the light isn't turned on for
+    // pictures. It goes by the printers, not by the destinations
+    const DN_DOES = DN_WHAT.concat('dark');
     const AMPM = new Intl.DateTimeFormat([], { hour: 'numeric' }).resolvedOptions().hour12;
     const DN_OWN = '@pushraker';
     const DN_STEPS = 4;     // from max to min
@@ -9077,11 +9219,11 @@ window.Restore = {
         if (m[4] === '24:00' && m[3] !== '00:00') m[4] = '00:00';
         return { now, hours: +m[1] || 8, stay: now && !m[1], until: !m[9] ? 0 : m[9] === 'on' ? -1 : +m[9], paused: !!m[8], id: m[10] || '', name: (m[11] || '').replace(/%23/g, '#').replace(/%25/g, '%'),
             days: now ? [...DN_DAYS] : DN_DAYS.filter(x => m[2].split(',').includes(x)), from: m[3] || '22:00', to: m[4] || '07:00',
-            lower: what.includes('lower'), by: dnBy((/(?:^|,)by(\d)(?=,|$)/.exec(m[5] || '') || [])[1] || 1), faults: what.includes('faults'), off: what.includes('off'),
+            lower: what.includes('lower'), by: dnBy((/(?:^|,)by(\d)(?=,|$)/.exec(m[5] || '') || [])[1] || 1), faults: what.includes('faults'), off: what.includes('off'), dark: what.includes('dark'),
             dests: dnIds(m[6]), printers: dnIds(m[7]) };
     }
     const dnLine = r => r.bad !== undefined ? r.bad : [...(r.now ? ['now', r.stay ? 'stay' : r.hours + 'h'] : [DN_DAYS.filter(x => r.days.includes(x)).join(',') || 'none', `${r.from}-${r.to}`]),
-        DN_WHAT.filter(w => r[w]).map(w => w === 'lower' && r.by > 1 ? `lower,by${r.by}` : w).join(','),
+        DN_DOES.filter(w => r[w]).map(w => w === 'lower' && r.by > 1 ? `lower,by${r.by}` : w).join(','),
         ...[['to', r.dests], ['on', r.printers]].map(([k, v]) => `${k}=${v ? v.join('+') || '-' : '*'}`),
         r.now ? r.until && 'until=' + (r.until < 0 ? 'on' : r.until) : r.paused && 'paused', r.id && 'id=' + r.id,
         dnNamed(r.name) && 'name=' + dnNamed(r.name).replace(/%/g, '%25').replace(/#/g, '%23')].filter(Boolean).join(' ');
@@ -9147,10 +9289,26 @@ window.Restore = {
     const dnPrinters = () => window.PUSHRAKER_PRINTER ? (window.PUSHRAKER_PRINTERS || []).map(p => ({ id: p.id, name: p.name })).sort((a, b) => a.name.localeCompare(b.name))
         : [{ id: 'printer', name: (state && state.name) || '' }];
     const dnDests = () => dests.filter(d => !d._removed).map(d => ({ id: d.id, name: d.name || defaultDestName(d.type) }));
+    // The printers with Turn on light for pictures at Yes: as they are on
+    // the page now, saved or not; one that isn't open here, as saved. Until
+    // Pushraker has said it: any may be
+    function dnLit() {
+        const me = window.PUSHRAKER_PRINTER || 'printer';
+        return dnPrinters().map(p => p.id).filter(x => {
+            const there = !moons.lit || moons.lit.includes(x);
+            const c = x === me ? state && { server: state, page: { picture_light: el('nt-light').value === 'yes' } } : ctxs[x];
+            // (a printer not reached yet: whether it has a light isn't known)
+            return !c ? there : c.page.picture_light && (there || !!(c.server.meta || {}).picture_light);
+        });
+    }
+    // Dark mode does something: one of its printers turns its light on
+    const dnDark = r => dnLit().some(x => !r.printers || r.printers.includes(x));
     // Why these times do nothing ('' when they do something)
     function dnIdle(r) {
         const ps = dnPrinters().map(p => p.id).concat(DN_OWN), ds = dnDests().map(d => d.id);
-        return !r.now && !r.days.length ? T('dnd.js.nodays') : !DN_WHAT.some(w => r[w]) ? T('dnd.js.nowhat')
+        return !r.now && !r.days.length ? T('dnd.js.nodays') : !DN_DOES.some(w => r[w]) ? T('dnd.js.nowhat')
+            : r.dark && dnDark(r) ? ''
+            : !DN_WHAT.some(w => r[w]) ? r.printers && !r.printers.some(x => x !== DN_OWN && ps.includes(x)) ? T('dnd.js.noprinters') : T('dnd.js.nolight')
             : r.dests && !r.dests.some(x => ds.includes(x)) ? T('dnd.js.nodests')
             : r.printers && !r.printers.some(x => ps.includes(x)) ? T('dnd.js.noprinters') : '';
     }
@@ -9173,7 +9331,7 @@ window.Restore = {
     function dnHere() {
         const d = curDest(), box = el('ds-dnd');
         if (!box) return;
-        const on = d ? dnRules.filter(r => r.bad === undefined && dnOn(r) && !dnIdle(r) && (!r.dests || r.dests.includes(d.id))) : [];
+        const on = d ? dnRules.filter(r => r.bad === undefined && dnOn(r) && !dnIdle(r) && DN_WHAT.some(w => r[w]) && (!r.dests || r.dests.includes(d.id))) : [];
         box.hidden = !on.length;
         if (!on.length) return;
         const said = [...new Set(on.map(r => r.now ? r.until < 0 ? T('dnd.js.on') : T('dnd.js.on.until', { time: dnUntil(r) }) : dnTime(r)))].join(', ');
@@ -9221,6 +9379,7 @@ window.Restore = {
             wait = 61 - (moons.second || 0);
             if (moons.now) dnSkew = moons.now - Date.now() / 1000;
             moonDraw();
+            el('dn-rules').querySelectorAll('.dn-rule').forEach(div => { if (div._idle) div._idle(); });
             if (moons.times) dnElsewhere(moons.times);
         } catch (e) { /* as they were, until it answers again */ }
         clearTimeout(moonTimer);
@@ -9283,7 +9442,7 @@ window.Restore = {
             const names = (ids, all, any) => !ids ? any : all.filter(x => ids.includes(x.id)).map(x => x.name).join(', ');
             const when = r.now ? r.stay ? T('dnd.js.stay') : T('dnd.js.hours.for', { n: r.hours })
                 : r.days.length === 7 ? T('dnd.js.every', { time: dnTime(r) }) : dnTime(r);
-            const what = [r.lower && T('dnd.js.lower', { steps: r.by }), r.faults && T('dnd.js.faults'), r.off && T('dnd.js.nothing')].filter(Boolean).join(' · ');
+            const what = [r.lower && T('dnd.js.lower', { steps: r.by }), r.faults && T('dnd.js.faults'), r.dark && dnDark(r) && T('dnd.js.dark'), r.off && T('dnd.js.nothing')].filter(Boolean).join(' · ');
             const who = [names(r.dests, ds, T('dnd.js.dests.all')), dnPrinters().length > 1 ? names(r.printers, ps, T('dnd.js.printers.all')) : ''].filter(Boolean).join(' · ');
             const title = dnNamed(r.name) || when, left = r.now && on;
             const small = (t, c) => t ? `<small${c ? ` class="${c}"` : ''}>${esc(t)}</small>` : '';
@@ -9331,15 +9490,29 @@ window.Restore = {
                 + `<span class="dn-next"></span></div></div>`
                 + `<div class="dn-what"><label><input type="checkbox" data-what="lower"> <span class="dn-lower">${slots(TH('dnd.js.lower'), { steps: `<input type="number" class="nt-input dn-by" min="1" max="${DN_STEPS}" step="1" inputmode="numeric" value="${r.by}" aria-label="${TH('dnd.js.lower.steps')}">` })}</span>${infoButton(T('dnd.js.lower.tip'))}</label>`
                 + `<div class="dn-faults"><label><input type="checkbox" data-what="faults"> ${TH('dnd.js.faults')}${infoButton(T('dnd.js.faults.tip'))}</label><span class="dn-max" hidden>${TH('dnd.js.faults.max')}</span></div>`
+                + `<label><input type="checkbox" data-what="dark"> ${TH('dnd.js.dark')}${infoButton(T('dnd.js.dark.tip'))}</label>`
                 + `<label><input type="checkbox" data-what="off"> ${TH('dnd.js.nothing')}</label></div><div class="dn-who"></div>`
                 + `<button type="button" class="btn btn-secondary dn-del">${TH('dnd.js.delete')}</button></div>`;
-            const idle = () => { q('.dn-idle').textContent = dnIdle(r); dnHeads(); };
+            // (Dark mode: greyed and unticked with Send nothing, and while no
+            // printer there is turns its light on: ticked again after. Its
+            // tooltip says why)
+            const dark = () => {
+                const c = q('[data-what=dark]'), none = !dnLit().length, grey = r.off || none;
+                c.checked = r.dark && !grey;
+                c.disabled = grey;
+                c.closest('label').classList.toggle('dn-grey', grey);
+                c.closest('label').querySelector('.nt-i').dataset.info = T('dnd.js.dark.tip')
+                    + (!none ? '' : ' ' + (dnPrinters().length <= 1 && !(state.meta || {}).picture_light ? T('dnd.js.dark.tip.no_light') : dnPrinters().length > 1 ? T('dnd.js.dark.tip.none') : T('dnd.js.dark.tip.off')));
+            };
+            const idle = () => { dark(); q('.dn-idle').textContent = dnIdle(r); dnHeads(); };
+            div._idle = idle;
             const put = () => { idle(); markDirty(); };
             // (Send nothing unticked: what it had unticked is ticked again)
-            let before = { lower: r.lower || !r.faults, faults: r.faults };
-            // What it does: Send nothing unticks and greys the other two
+            let before = { lower: r.lower || !r.faults && !r.dark, faults: r.faults, dark: r.dark };
+            // What it does: Send nothing unticks and greys the others
             const what = () => {
                 div.querySelectorAll('[data-what]').forEach(c => {
+                    if (c.dataset.what === 'dark') return;
                     const grey = r.off && c.dataset.what !== 'off';
                     c.checked = !!r[c.dataset.what] && !grey;
                     c.disabled = grey;
@@ -9392,9 +9565,10 @@ window.Restore = {
             div.querySelectorAll('.dn-all, .dn-from, .dn-to').forEach(c => c.onchange = () => { times(); put(); });
             div.querySelectorAll('[data-what]').forEach(c => c.onchange = () => {
                 r[c.dataset.what] = c.checked;
+                if (c.dataset.what === 'dark') { put(); return; }
                 if (r.off) {
-                    if (r.lower || r.faults) before = { lower: r.lower, faults: r.faults };
-                    r.lower = false; r.faults = false;
+                    if (r.lower || r.faults || r.dark) before = { lower: r.lower, faults: r.faults, dark: r.dark };
+                    r.lower = false; r.faults = false; r.dark = false;
                 } else if (c.dataset.what === 'off') Object.assign(r, before);
                 what(); put();
             });
@@ -9414,7 +9588,7 @@ window.Restore = {
         // First in the list, open, and off until it is turned on; the
         // priority lowered: the mildest, to change from
         dnRules.unshift({ now: true, hours: 8, stay: false, until: 0, paused: false, id: dnNew(), name: '', _open: true,
-            days: [...DN_DAYS], from: '22:00', to: '07:00', lower: true, by: 1, faults: false, off: false, dests: null, printers: null });
+            days: [...DN_DAYS], from: '22:00', to: '07:00', lower: true, by: 1, faults: false, off: false, dark: false, dests: null, printers: null });
         markDirty();
         dnRender();
         el('dn-rules').firstElementChild.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
@@ -9734,6 +9908,17 @@ window.Restore = {
         loadDest(curDest());
         renderDestNav();
         el('nt-email-preset').onchange = applyPreset;
+        el('nt-email-security').addEventListener('change', updateEmail);
+        [['nt-email-any', T('dest.email.any.text')], ['nt-sv-any', T('dest.svc.sms.any.text')]].forEach(([id, text]) => el(id).addEventListener('change', async () => {
+            const box = el(id);
+            if (!box.checked) return;
+            // (ticked once it is confirmed)
+            box.checked = false;
+            if (!await confirmDanger(T('dest.email.any.title'), text, T('dest.email.any.yes'), null, false, null, { keep: T('dest.email.any.keep') })) return;
+            box.checked = true;
+            markDirty();
+        }));
+        el('nt-sv-server').addEventListener('input', updateSvcAny);
         el('nt-email-username').onchange = () => {
             const u = el('nt-email-username').value.trim();
             if (!el('nt-email-from').value.trim() && el('nt-email-preset').value === 'gmail' && u.includes('@')) {
@@ -9993,6 +10178,7 @@ window.Restore = {
                 ? (state.meta.progress_marks || [25, 50, 75]).filter(m => el('nt-pm-' + m) && el('nt-pm-' + m).checked).join(',')
                 : progressMarks().join(','),
             progress_values: el('nt-pv-25') ? [25, 50, 75].map(m => el('nt-pv-' + m).value.trim()).join(',') : (state.progress_values || '25,50,75'),
+            progress_over: el('nt-progress-over') ? el('nt-progress-over').value.trim() : state.progress_over,
             progress_update: el('nt-progress-update') ? el('nt-progress-update').checked : !!state.progress_update,
             // The printer's clock may be UTC: ETAs are shown in this browser's time zone
             timezone: el('nt-tz').value || 'browser',
@@ -10202,6 +10388,14 @@ window.Restore = {
         return n || null;
     }
     // Any printer's pushraker (standalone: each its own address)
+    // Standalone: the sign-in to Pushraker ran out. With unsaved changes the
+    // page stays, with the way to sign in beside it. What to say
+    function signedOut() {
+        const at = '/login?next=' + encodeURIComponent(location.pathname);
+        if (!dirty()) { closing = true; location.href = at; return T('save.js1.signed_out'); }
+        el('pr-status').innerHTML = `<span style="color:var(--error)">${slots(TH('save.js1.signed_out.unsaved'), { link: `<a href="${at}" target="_blank" rel="noopener">${TH('save.js1.signed_out.link')}</a>` })}</span>`;
+        return T('save.js1.signed_out.text');
+    }
     async function apiAt(id, path, method, body) {
         if (!id || id === window.PUSHRAKER_PRINTER) return api(path, method, body);
         const headers = body ? { 'Content-Type': 'application/json' } : {};
@@ -10210,8 +10404,7 @@ window.Restore = {
         let d = null;
         try { d = JSON.parse(await r.text()); } catch (e) { d = null; }
         if (r.status === 401) {
-            location.href = '/login?next=' + encodeURIComponent(location.pathname);
-            throw new Error(T('setup.js2.signedout'));
+            throw new Error(signedOut());
         }
         if (!r.ok) throw new Error(d && d.error && d.error.message ? d.error.message : `HTTP ${r.status}`);
         return d ? d.result : null;
@@ -10579,6 +10772,7 @@ window.Restore = {
             d.problems = all;
             d.problem = all.length ? all[0].message : '';
             d.problem_field = all.length ? all[0].field : '';
+            d.problem_part = !!all.length && all.every(p => p.part);
         });
         if (uniKeep) {
             UNIVERSAL_ROWS.forEach(rid => {
@@ -10632,7 +10826,10 @@ window.Restore = {
         const notReady = t => { el('pr-status').innerHTML = `<span style="color:var(--error)">${slots(TH('save.js2.notready'), { why: esc(t) })}</span>`; };
         const gone = H ? H.removing() : new Set();
         const me = window.PUSHRAKER_PRINTER || '';
-        const meDirty = !gone.has(me) && (queued.length > 0 || JSON.stringify(collect(false)) !== saved);
+        // (a Telegram chat or Discord user that wasn't found: looked up again,
+        // though nothing on the page changed)
+        const lookAgain = dests.some(d => !d._removed && d.enabled !== false && probs(d).some(p => p.field === { telegram: 'telegram_chat', discord_dm: 'discord_user' }[d.type]));
+        const meDirty = !gone.has(me) && (queued.length > 0 || lookAgain || JSON.stringify(collect(false)) !== saved);
         // Every field that can't be saved, on every tab, outlined at once
         // (Pushraker's port and the like too), before any question
         const said = [!gone.has(me) && !liveCheckAll(), !gone.has(me) && !coCheck(), !!(hk && hkBad())].some(Boolean);
@@ -10749,7 +10946,9 @@ window.Restore = {
         // (the open printer is one of those removed: last, as the
         // destinations and Pushraker's own settings are saved through it)
         if (home && !gone.has(me)) await runHome();
-        let destsStored = false;
+        // What the window says: what is wrong, and one line that it's saved
+        // (doneSaid: a printer's), whichever settings they were
+        let destsStored = false, partSaved = false, doneSaid = false;
         // (they are every printer's: stored now)
         const destsNow = (sent, data) => {
             destsStored = true;
@@ -10766,7 +10965,7 @@ window.Restore = {
             try {
                 destsNow(payload.destinations, await api('/server/pushraker/config', 'POST', { destinations: payload.destinations, page: openedFor({ was: {}, loaded: {} }) }));
                 destsHere();
-                lines.push('++ ' + T('save.js2.dest.saved'));
+                partSaved = true;
             } catch (e) { ok = false; lines.push('!! ' + T('save.js2.dest.failed', { error: e.message })); }
             showConsole(lines);
         }
@@ -10821,7 +11020,7 @@ window.Restore = {
                     if (job.id === me) ['nt-login', 'nt-login-user'].forEach(id => Fields.mark(el(id), ''));
                     if (job.id === me) el('nt-login').value = '';
                     else if (ctxs[job.id]) { delete ctxs[job.id].page._login; delete ctxs[job.id].page._login_user; }
-                    if (d.line) say(d.line);
+                    if (d.waits) say('!! ' + d.line);
                 }
                 // Standalone, another harness: the printer reconnects with it
                 if (pr && harness !== undefined && harness !== (pr.harness || '')) {
@@ -10831,7 +11030,6 @@ window.Restore = {
                     const d = await r.json().catch(() => ({}));
                     if (!r.ok) throw new Error((d.error && d.error.message) || `HTTP ${r.status}`);
                     pr.harness = harness;
-                    if (d.line) say(d.line);
                     after = after || location.pathname + location.search;   // the page again, with it
                     await new Promise(res => setTimeout(res, 1500));   // reconnecting
                 }
@@ -10857,6 +11055,7 @@ window.Restore = {
                     ok = ok && left;
                 }
                 say('++ ' + (left ? T('save.js2.done') : T('save.js2.done.except')));
+                doneSaid = true;
                 if (job.id === me) queued = left ? [] : (runQueued.failed || []).slice();
                 // (another printer's page isn't kept once it's saved: said, so it's done again there)
                 else if (!left) say('!! ' + T('save.js2.again', { printer: name }));
@@ -10882,7 +11081,7 @@ window.Restore = {
         if (upa) {
             try {
                 upAuto(await upCall({ action: 'auto', on: el('up-auto').checked }));
-                lines.push('++ ' + (upAutoSaved ? T('save.js2.updates.on') : T('save.js2.updates.off')));
+                partSaved = true;
             } catch (e) { ok = false; lines.push('!! ' + T('save.js2.updates.failed', { error: e.message })); }
         }
         if (uni) {
@@ -10894,7 +11093,7 @@ window.Restore = {
                 savedUni = JSON.stringify(uniBody);
                 sysFilled.clear();
                 sysFollow = {};
-                lines.push('++ ' + T('save.js2.system.saved'));
+                partSaved = true;
                 // The page, with them as saved now. Something else failed
                 // (its unsaved edits stay on the page): what the page
                 // shows of them counts as saved, so the next Save & Apply
@@ -10914,26 +11113,28 @@ window.Restore = {
                 state.do_not_disturb = savedState.do_not_disturb = kept;
                 dnLoad(kept);
                 moonLoad();
-                lines.push('++ ' + T('save.js2.dnd.saved'));
+                partSaved = true;
             } catch (e) { ok = false; lines.push('!! ' + T('save.js2.dnd.failed', { error: e.message })); }
         }
         if (hk) {
             try {
                 hkShow(await api('/server/pushraker/history', 'POST', { action: 'keep', keep: hkNum('hk-keep'), mb: hkNum('hk-keep') ? hkNum('hk-mb') : (hkMbSaved || 5) }), true);
                 el('hk-warn').style.display = 'none';
-                lines.push('++ ' + (hkSaved ? T('save.js2.history.keep', { number: hkSaved, size: hkMbSaved }) : T('save.js2.history.off')));
+                partSaved = true;
             } catch (e) { ok = false; lines.push('!! ' + T('save.js2.history.failed', { error: e.message })); }
         }
         if (dbg) {
             try {
                 dbgShow(await api('/server/pushraker/logging', 'POST', { debug: el('ab-debug').checked, mb: String(el('ab-debug-mb').value).trim() }));
-                lines.push('++ ' + (dbgSaved ? T('save.js2.debug.on', { size: dbgMbSaved }) : T('save.js2.debug.off', { size: dbgMbSaved })));
+                partSaved = true;
             } catch (e) { ok = false; lines.push('!! ' + T('save.js2.debug.failed', { error: e.message })); }
         }
         // (destinations that couldn't be saved: the printer stays, still
         // marked, so that what was typed isn't lost with its page)
         const homeWaits = home && gone.has(me) && destTouched && !destsStored;
         if (home && gone.has(me) && !homeWaits) await runHome();
+        // (settings that are no printer's: said once, like a printer's)
+        if (partSaved && !doneSaid) lines.push('++ ' + (ok ? T('save.js2.done') : T('save.js2.done.except')));
         showConsole(lines);
         // A plugin came, went or was switched: its own notifications are
         // on the page, or gone from it, at once (something
@@ -11129,7 +11330,7 @@ window.Restore = {
             let data;
             if (all.length > 1) {
                 const lines = [];
-                let okAll = true;
+                let okAll = true, untrusted;
                 for (const p of all) {
                     const mine = p.id === window.PUSHRAKER_PRINTER;
                     // (another printer's unsaved changes: kept since its
@@ -11142,12 +11343,14 @@ window.Restore = {
                     try {
                         const r = await apiAt(p.id, '/server/pushraker/test', 'POST', body);
                         lines.push(...((r && r.lines) || []));
+                        untrusted = (r && r.untrusted) || untrusted;
                         okAll = okAll && !!(r && r.ok);
                     } catch (e) { lines.push('!! ' + e.message); okAll = false; }
                 }
-                data = { lines, ok: okAll };
+                data = { lines, ok: okAll, untrusted };
             } else data = await api('/server/pushraker/test', 'POST', Object.assign({}, payload, { do_not_disturb: dnTimes() }));
             showConsole(data.lines || []);
+            certNow(data.untrusted);
             if (data.ok) el('pr-status').textContent = T('dest.js2.test.sent');
             else el('pr-status').innerHTML = failed;
             runEnd(data.ok ? TH('dest.js2.test.run.sent') : failed, data.ok);
@@ -11159,6 +11362,20 @@ window.Restore = {
             busy(false);
         }
     }
+
+    // SMS: what the provider says is left, in its own words
+    el('nt-sv-balance-check').onclick = async () => {
+        const btn = el('nt-sv-balance-check'), out = el('nt-sv-balance-said'), id = curId;
+        if (!el('nt-sv-balance').value.trim()) { Fields.mark(el('nt-sv-balance'), T('dest.svc.sms.balance_missing')); el('nt-sv-balance').focus(); return; }
+        btn.disabled = true;
+        out.textContent = T('dest.svc.sms.checking');
+        let said;
+        try {
+            said = T('dest.svc.sms.said', { answer: (await api('/server/pushraker/test', 'POST', Object.assign(collect(false), { dest: id, balance: true }))).said });
+        } catch (e) { said = e.message; }
+        btn.disabled = false;
+        if (curId === id) out.textContent = said;
+    };
 
     // Check now (Software updates): uses the saved settings, sends even
     // when the list is the same as the last notification
@@ -12704,7 +12921,7 @@ window.Restore = {
     let hiData = null, hiPage = 0, hiOpen = null;
     const hiPics = {};
     // The most complete first: the one a notification opens as
-    const HI_ORDER = ['email', 'discord', 'discord_dm', 'ntfy', 'telegram', 'slack', 'matrix', 'signal', 'homeassistant', 'pushover', 'gotify', 'bark', 'mqtt', 'apprise', 'webhook'];
+    const HI_ORDER = ['email', 'discord', 'discord_dm', 'ntfy', 'telegram', 'slack', 'matrix', 'signal', 'homeassistant', 'pushover', 'gotify', 'bark', 'sms', 'mqtt', 'webhook'];
     const HI_TYPE = { email: 'Email', discord: 'Discord', discord_dm: 'Discord', ntfy: 'ntfy', telegram: 'Telegram', pushover: 'Pushover', gotify: 'Gotify', webhook: 'Webhook' };
     // Its name on the page (HI_TYPE is what a saved entry is compared with)
     const hiKind = t => HI_TYPE[t] || svcOf(t).label;
@@ -12904,7 +13121,7 @@ window.Restore = {
     async function hiView(n, s) {
         const v = el('hi-view');
         v.classList.toggle('dark', !s || s.type !== 'email');
-        const links = !s || s.type === 'webhook' ? [] : ['pushover', 'bark'].includes(s.type) ? (n.links || []).slice(0, 1) : (n.links || []);
+        const links = !s || ['webhook', 'sms'].includes(s.type) ? [] : ['pushover', 'bark'].includes(s.type) ? (n.links || []).slice(0, 1) : (n.links || []);
         // The picture, then the title and the text as the destination shows them
         v.innerHTML = (s && s.picture ? '<img alt="" id="hi-vimg">' : '')
             + `<div class="hi-vt">${hiText(s && s.type, (s ? s.title : n.title) || '')}</div>`

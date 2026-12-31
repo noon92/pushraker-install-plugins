@@ -3,7 +3,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 @noon92
 
 """The settings: what the web page edits, how they are checked, stored and
-turned into the component's options (Apprise URLs per notification).
+turned into the component's options (an address for each notification: sending.py).
 
 Settings live in <data_path>/config/pushraker.conf, a plain INI file
 ([pushraker] section) that shows in Fluidd's and Mainsail's config editor
@@ -32,7 +32,7 @@ from typing import (Any, Callable, Collection, Dict, List, Optional, Sequence, S
                     Tuple)
 from urllib.parse import quote, urlparse
 
-from . import addresses, applite, examples, i18n, old_defaults, services, wholefile
+from . import addresses, examples, i18n, old_defaults, services, wholefile
 from . import mute as mutemod
 from . import cost as costmod
 from . import maintenance
@@ -42,7 +42,7 @@ from .extensions import DOCS_MAIN
 from .wholefile import to_disk as _to_disk
 
 PROVIDERS = ["ntfy", "gotify", "pushover", "telegram", "discord",
-             "discord_dm", *services.TYPES, services.OTHER]
+             "discord_dm", *services.TYPES]
 EMAIL_SECURITY = ["starttls", "ssl", "none"]
 PRIORITIES = ["min", "low", "default", "high", "max"]
 # Pushover emergency (2) repeats until acknowledged, beyond ntfy's "max";
@@ -797,6 +797,8 @@ def disk_limit_ok(text: str) -> bool:
                               else 50 <= float(m[1]) <= 1000000)
 
 
+# The longest "Prints over … minutes" of Progress: about a week
+PROGRESS_OVER_MAX = 9999
 # The printer's own settings ([pushraker])
 STRING_FIELDS = ("printer_url", "live_camera", "remote_host",
                  "camera", "name", "timezone", "browser_timezone",
@@ -812,7 +814,7 @@ INT_FIELDS = ("layers_complete", "filament_low_percent",
               "bed_cool_temp", "upcoming_pause_layers", "dryer_humidity",
               "mmu_humidity",
               "reconnect_minutes", "maintenance_repeat_days",
-              "maintenance_repeat_times", "countdown")
+              "maintenance_repeat_times", "progress_over", "countdown")
 BOOL_FIELDS = ("enabled", "filament_unknown", "external_gcode",
                "picture_light", "macros_update", "progress_update",
                "history_enabled")
@@ -825,17 +827,20 @@ DEST_PUSH_FIELDS = ("server", "topic", "auth", "username", "pushover_user",
                     "discord_user", "discord_mention")
 # The settings the newer services share (services.py)
 DEST_SERVICE_FIELDS = ("service_server", "service_user", "service_channel",
-                       "service_mention")
+                       "service_mention", *services.SMS_FIELDS)
 DEST_PUSH_FIELDS += DEST_SERVICE_FIELDS
-DEST_EMAIL_FIELDS = ("email_host", "email_security", "email_username",
+# (email_check_certificate: "true", or "false" for a mail server of one's
+# own whose certificate can't be checked)
+DEST_EMAIL_FIELDS = ("email_host", "email_security",
+                     "email_check_certificate", "email_username",
                      "email_from", "email_to")
 DEST_STRING_FIELDS = DEST_PUSH_FIELDS + DEST_EMAIL_FIELDS
 # In pushraker.secrets, never in pushraker.conf or a backup
 SECRET_FIELDS = ("secret", "email_password", "webhook_url")
 # What one of them is entered for (merge_page)
 SECRET_BESIDE = ("type", "server", "auth", "username", "gotify_server",
-                 "service_server", "service_user", "email_host",
-                 "email_port", "email_security", "email_username")
+                 "service_server", "service_user", "service_balance",
+                 "email_host", "email_port", "email_security", "email_username")
 SECRET_SCOPES = ("secret_for", "email_password_for")
 DEST_FIELDS = DEST_STRING_FIELDS + ("email_port",) + SECRET_FIELDS \
     + SECRET_SCOPES
@@ -904,7 +909,8 @@ SETTINGS_FORMAT = 3
 FACTS = ("enabled", "name", "timezone", "browser_timezone", "printer_url",
          "live_camera", "remote_host")
 # A destination's settings that have a default (the rest are its own facts)
-DEST_FOLLOW = ("auth", "email_port", "email_security")
+DEST_FOLLOW = ("auth", "email_port", "email_security",
+               "email_check_certificate")
 
 # Do not disturb, one list for the whole of Pushraker, kept with the
 # destinations ([pushraker do_not_disturb] in their file). A line each:
@@ -916,7 +922,8 @@ DEST_FOLLOW = ("auth", "email_port", "email_security")
 # days: the days a rule starts on (one that ends at or before its start
 # runs into the next day); what: lower (the priority one step down; with
 # by2, by3 or by4 after it, that many steps), faults (only faults and
-# errors), off (nothing is sent). The steps are a word of their own, so
+# errors), off (nothing is sent), and dark (the printer's light isn't
+# turned on for pictures), alone or with the first two. The steps are a word of their own, so
 # that a Pushraker that doesn't know them reads "lower,by3" as lower: the
 # rule isn't lost there, it lowers by 1. The times are the
 # printer's (time_zone), by the clock on the wall: 22:00 is 22:00 on a day
@@ -932,6 +939,11 @@ DEST_FOLLOW = ("auth", "email_port", "email_security")
 DND_KEY = "do_not_disturb"
 DND_DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 DND_WHAT = ("lower", "faults", "off")
+# With the first two or alone: Dark mode, the light isn't turned on for
+# pictures. About the printer, not about notifications: it goes by on=, and
+# to= changes nothing
+DND_DARK = "dark"
+DND_DOES = DND_WHAT + (DND_DARK,)
 DND_SECTION = "pushraker do_not_disturb"
 DND_OWN = "@pushraker"      # (no printer's id: slug() in standalone/host.py)
 DND_MAX = 100               # in the file (the page adds up to DND_PAGE_MAX)
@@ -1021,14 +1033,14 @@ def _dnd_rule(r: Any) -> Optional[Dict[str, Any]]:
         if not m:
             return None
         does = (m["does"] or "").lower()
-        if does and not set(does.split(",")) & set(DND_WHAT):
+        if does and not set(does.split(",")) & set(DND_DOES):
             return None
         by = RX_DND_BY.search(does)
         over = (m["until"] or "").lower()
         if over.isdecimal() and int(over) > DND_LATEST:
             return None         # (no date a calendar here has)
         r = {"days": m["days"], "from": m["from"], "to": m["to"],
-             **{w: True for w in does.split(",") if w in DND_WHAT},
+             **{w: True for w in does.split(",") if w in DND_DOES},
              "dests": m["dests"], "printers": m["printers"],
              "now": m["days"] is None,
              "hours": float(m["hours"]) if m["hours"] else None,
@@ -1056,6 +1068,7 @@ def _dnd_rule(r: Any) -> Optional[Dict[str, Any]]:
     return {"days": sorted(set(days)), "from": start, "to": end,
             "lower": 0 if off else _dnd_steps(r.get("lower")),
             "faults": bool(r.get("faults")) and not off, "off": off,
+            "dark": bool(r.get("dark")) and not off,
             "dests": _dnd_ids(r.get("dests")),
             "printers": _dnd_ids(r.get("printers")),
             "now": bool(r.get("now")), "hours": _dnd_hours(r.get("hours")),
@@ -1077,8 +1090,8 @@ def _dnd_hours(raw: Any) -> Optional[float]:
 def dnd_rules(raw: Any) -> List[Dict[str, Any]]:
     """The ones that can be read: [{"days": [0..6, Monday first], "from",
     "to": minutes of the day, "lower": the steps (0: not lowered),
-    "faults", "off", "dests", "printers": ids (None: all), "paused": a set
-    of times that is turned off, "now": it is turned on by hand (no days or
+    "faults", "off", "dark", "dests", "printers": ids (None: all), "paused":
+    a set of times that is turned off, "now": it is turned on by hand (no days or
     times), "hours": for so long (None: until it is turned off), "until":
     when that is over (DND_ON: no end; 0: it is off), "id", "name"}]. raw:
     their lines, or the same as dicts."""
@@ -1089,7 +1102,7 @@ def dnd_rules(raw: Any) -> List[Dict[str, Any]]:
 def dnd_line(r: Dict[str, Any]) -> str:
     """A set of times (_dnd_rule's) as the file and the page have it."""
     does = ",".join(w + (f",by{r[w]}" if w == "lower" and r[w] > 1 else "")
-                    for w in DND_WHAT if r[w])
+                    for w in DND_DOES if r[w])
 
     def ids(xs: Optional[List[str]]) -> str:
         return "*" if xs is None else "+".join(xs) or "-"
@@ -1369,6 +1382,26 @@ def dnd_now(raw: Any, when: datetime.datetime, dest: Optional[str] = None,
     return out
 
 
+def dnd_dark(raw: Any, when: datetime.datetime, printer: str,
+             dests: Any = (), known: bool = True) -> bool:
+    """Whether this printer's light is left off for pictures at a moment
+    (when: in its time zone): Dark mode applies to it, or nothing is sent to
+    any of dests (the ids of the destinations it sends to). known: the clock
+    is right; while it isn't (after a power cut), whatever goes by it
+    counts as on: better a dark picture than a light at night."""
+    def on(r: Dict[str, Any]) -> bool:
+        if not known:
+            return not r["paused"] and bool(
+                r["until"] if r["now"] else r["days"])
+        return bool(_dnd_until(r, when) or _dnd_on(r, when))
+    rules = [r for r in dnd_rules(raw)
+             if (r["dark"] or r["off"] and dests) and on(r)]
+    return any(r["dark"] and _dnd_for(dict(r, dests=None), None, printer)
+               for r in rules) or bool(dests) and all(
+        any(r["off"] and _dnd_for(r, d, printer) for r in rules)
+        for d in dests)
+
+
 def dnd_fault(rid: str, priority: str = "") -> bool:
     """Whether "Only faults and errors" lets a notification through."""
     if rid.startswith(("custom_", "macro_")) or rid == "macro":
@@ -1391,7 +1424,7 @@ def _dnd_level(service: str, priority: str) -> Any:
         return priority in ("min", "low")
     if service == "bark":
         return {"min": 0, "low": 0, "default": 1}.get(priority, 2)
-    if service in ("signal", services.OTHER):
+    if service in ("signal", "sms"):
         return ""
     return priority
 
@@ -1461,15 +1494,15 @@ class Env:
       name          the printer's default name
       rows_unavailable  rows the printer can't produce (off by default and
                     left off the page unless turned on in pushraker.conf)
-      ntfy_token    the installed Apprise's ntfy takes an access token
-                    (False on Apprise 1.2.0: pushraker.ntfy sends instead)
       rows_missing  rows for hardware the printer doesn't have (a chamber,
                     driver temperatures): left off the page even when on;
                     their settings stay as saved
       preprint      the printer has pre-print calibrations (the Print
                     started row's checkbox)
       time_methods  [{"id", "label", "help"}] the time-left methods on
-                    offer, and time_default the printer's default
+                    offer, and time_default the printer's default;
+                    time_note: which was the most accurate on this model,
+                    where that was measured, "" elsewhere
       bridge_url    pushraker's own live view of the camera (standalone,
                     a Bambu Lab printer), "" when there's none or its
                     address isn't set
@@ -1487,10 +1520,10 @@ class Env:
                  error_index_url: str = "", name: str = "Printer",
                  rows_unavailable: Sequence[str] = (),
                  rows_missing: Sequence[str] = (),
-                 ntfy_token: bool = True,
                  preprint: bool = False,
                  time_methods: Optional[List[Dict[str, str]]] = None,
                  time_default: str = "blend",
+                 time_note: str = "",
                  app_urls: Optional[List[Dict[str, str]]] = None,
                  bridge_url: str = "",
                  mmu_ui: Optional[List[Dict[str, Any]]] = None,
@@ -1539,10 +1572,10 @@ class Env:
         self.app_urls = list(app_urls or [])
         self.time_methods = time_methods or []
         self.time_default = time_default
+        self.time_note = time_note
         self.preprint = preprint
         self.rows_unavailable = set(rows_unavailable)
         self.rows_missing = set(rows_missing)
-        self.ntfy_token = ntfy_token
         self.spoolman_url = spoolman_url.rstrip("/")
         self.error_index_url = error_index_url
         self.name = name
@@ -1595,11 +1628,15 @@ DEST_DEFAULTS: Dict[str, Any] = {
     "service_user": "",
     "service_channel": "",
     "service_mention": "",
+    # SMS: what its provider calls the key, the sender, the recipient and
+    # the text, and how they are sent (json, form)
+    **{k: "" for k in services.SMS_FIELDS},
     "secret": "",
     "secret_for": "",       # the service the push secret belongs to
     "email_host": "",
     "email_port": 587,
     "email_security": "starttls",
+    "email_check_certificate": "true",
     "email_username": "",
     "email_password": "",
     "email_password_for": "",   # the SMTP server and account it's for
@@ -1666,6 +1703,8 @@ def _defaults(name: str) -> Dict[str, Any]:
         # The Progress row's three percentages, one per mark slot (the
         # slots keep their names 25, 50, 75: progress_marks ticks them)
         "progress_values": "25,50,75",
+        # Only for prints longer than this many minutes (0: for every print)
+        "progress_over": 30,
         # The Progress row on Discord and Telegram: one message that is
         # updated (component.LIVE_ROW), in place of one at each mark
         "progress_update": False,
@@ -2426,7 +2465,8 @@ def destination_lines(dests: List[Dict[str, Any]]) -> List[str]:
             DEST_EMAIL_FIELDS + ("email_port",) if kind == "email" else ()
         for key in keys:
             if key in DEST_SERVICE_FIELDS and not d[key] \
-                    and d["type"] not in services.TYPES:
+                    and (d["type"] not in services.TYPES
+                         or key in services.SMS_FIELDS):
                 continue
             lines.append(_setting(key, d[key], key in DEST_FOLLOW
                                   and d[key] == DEST_DEFAULTS[key]))
@@ -2540,6 +2580,29 @@ def _dest_sections(cfg: Any) -> Dict[str, str]:
     return out
 
 
+def other_destinations(cfg: Any) -> List[str]:
+    """The names of those of 0.5.0b3's type "Other (Apprise address)", which
+    nothing is sent to any more: they stay in the file."""
+    return [plain_name(cfg[name].get("name")) or _dest_id(name)
+            for name in cfg.sections() if name.startswith(DEST_SECTION)
+            and plain(cfg[name].get("type")).lower() == "apprise"
+            and truthy(plain(cfg[name].get("enabled", "true")))]
+
+
+def checks(text: Any) -> str:
+    """Whether the mail server's certificate is checked, "true" or "false".
+    It is, unless something plainly says that it isn't."""
+    return "false" if text is False or str(text).strip().lower() in (
+        "false", "no", "off", "0") else "true"
+
+
+def checks_for(host: Any, text: Any) -> str:
+    """...of this mail server: Gmail's and Brevo's always is. The page has
+    no checkbox for them, so it couldn't show that it's off."""
+    return "true" if str(host).strip().lower() in {
+        p["host"] for p in EMAIL_PRESETS.values()} else checks(text)
+
+
 def parse_destinations(cfg: Any) -> List[Dict[str, Any]]:
     """The [pushraker destination <id>] sections, in file order. One that
     can't be loaded (its type unknown) stays in the file: _save_files."""
@@ -2556,6 +2619,8 @@ def parse_destinations(cfg: Any) -> List[Dict[str, Any]]:
                 # (each is one line: a line break put into an address by
                 # hand would be another address, and its token be dropped)
                 d[key] = _string(sec, key).replace("\n", "")
+        d["email_check_certificate"] = checks_for(
+            d["email_host"], d["email_check_certificate"])
         # (from before the list for the whole of Pushraker: dnd_read)
         if plain(sec.get(DND_KEY, "")):
             d[DND_KEY] = plain(sec.get(DND_KEY))
@@ -2565,7 +2630,7 @@ def parse_destinations(cfg: Any) -> List[Dict[str, Any]]:
             pass
         if _format_of(sec) < 3:
             for key in DEST_FOLLOW:
-                if d[key] == old_defaults.DESTINATION[key]:
+                if d[key] == old_defaults.DESTINATION.get(key):
                     d[key] = DEST_DEFAULTS[key]
         out.append(d)
     return out
@@ -2728,9 +2793,10 @@ class _Files:
         if b"\0" in raw and raw[:2] not in (b"\xff\xfe", b"\xfe\xff"):
             return True
         text = _decode(raw, "replace").strip()
-        if not text:
-            # Empty: Pushraker never writes that. With nothing beside it
-            # there is nothing to lose: a new install
+        if not re.search(r"(?m)^\s*[#;\[]|[=:]", text):
+            # Empty, or nothing in it is a setting: Pushraker never writes
+            # that. With nothing beside it there is nothing to lose: a new
+            # install
             return bool(self._worked.get(path) or self._bytes(path + LAST)
                         or self._bytes(self.secrets_path
                                        if path == self.settings_path
@@ -2766,6 +2832,14 @@ class _Files:
             self._worked = {self.settings_path: used[0],
                             self.secrets_path: used[1]}
         return used[0], used[1], there[0], there[1]
+
+    def others(self) -> List[str]:
+        """other_destinations, of the file that has the destinations."""
+        shared = getattr(self, "shared", None)
+        if shared is not None:
+            return shared.others()      # type: ignore[no-any-return]
+        return other_destinations(_parse_ini(_decode(
+            self._read()[0], "replace"))[0])
 
     def damage(self) -> Dict[str, bool]:
         """damaged, standalone the shared destinations' files too."""
@@ -4337,6 +4411,13 @@ def validate(data: Dict[str, Any], current: Dict[str, Any],
         raise ConfigError(i18n.t("srv.set.progress_values"),
                           "progress_values")
     s["progress_values"] = ",".join(str(int(v)) for v in vals)
+    if "progress_over" in data:
+        try:
+            s["progress_over"] = int(data["progress_over"])
+        except (TypeError, ValueError, OverflowError):
+            raise ConfigError(i18n.t("srv.set.progress_over"), "progress_over")
+    if not 0 <= s["progress_over"] <= PROGRESS_OVER_MAX:
+        raise ConfigError(i18n.t("srv.set.progress_over"), "progress_over")
 
     for key in STRING_FIELDS:
         if RX_CONTROL.search(s[key]):
@@ -4851,7 +4932,9 @@ def validate_destinations(raw: Any, current: List[Dict[str, Any]],
         d["enabled"] = bool(item.get("enabled", True))
         for key in DEST_STRING_FIELDS:
             if key in item:
-                d[key] = tidy_field(dtype, key, item[key])
+                d[key] = checks(item[key]) if key == \
+                    "email_check_certificate" else \
+                    tidy_field(dtype, key, item[key])
                 if key in ("server", "gotify_server", "service_server") and \
                         addresses.has_login(d[key]):
                     # (never stored there: this file goes into backups)
@@ -4866,6 +4949,8 @@ def validate_destinations(raw: Any, current: List[Dict[str, Any]],
                 elif plain(d[key], key) != d[key]:
                     found.append(_dest_error(
                         d, i18n.t("srv.set.dest.hash"), key))
+        d["email_check_certificate"] = checks_for(
+            d["email_host"], d["email_check_certificate"])
         if "email_port" in item:
             try:
                 d["email_port"] = int(item["email_port"])
@@ -5227,7 +5312,8 @@ def _check_view(d: Dict[str, Any], v: Dict[str, Any],
             server("gotify_server", "srv.set.dest.gotify_server",
                    "srv.set.dest.gotify_port")
             if "//[" in v["gotify_server"]:
-                # (an older Apprise reads another address out of an IPv6 one)
+                # (the versions up to 0.5.0b3 could send to another address
+                # than an IPv6 one, and one of them can be put back)
                 bad("srv.set.dest.gotify_server", "gotify_server")
         if v["enabled"] or v["secret"]:
             if not RX_GOTIFY_TOKEN.fullmatch(v["secret"]):
@@ -5270,7 +5356,7 @@ def _check_view(d: Dict[str, Any], v: Dict[str, Any],
     return found
 
 
-LABELLED_SERVICES = (*services.TYPES, services.OTHER)
+LABELLED_SERVICES = services.TYPES
 
 
 def clean_text(value: Any, cap: int) -> str:
@@ -5467,11 +5553,11 @@ def validate_email(s: Dict[str, Any]) -> List[ConfigError]:
         bad("email_port", i18n.t("srv.set.mail.port"))
     host = addresses.host(s["email_host"])
     if host and not re.search("[_:]", host):
-        # (one with these Apprise can't read: it logs in at the server of
-        # the user name's address then)
+        # (one with these isn't taken: the versions up to 0.5.0b3, and one
+        # of them can be put back, log in at the server of the user name's
+        # address then)
         s["email_host"] = host
-    if not host or re.search("[_:]", host) or not applite.mail_server_read(
-            host, s["email_username"]):
+    if not host or re.search("[_:]", host):
         bad("email_host", i18n.t("srv.set.mail.host"))
     if s["email_username"] and not RX_EMAIL_USER.fullmatch(
             s["email_username"]):
@@ -5551,7 +5637,12 @@ def secret_scope(s: Dict[str, Any]) -> str:
     if s["provider"] == "gotify":
         return f"gotify|{_hostname(s.get('gotify_server'))}"
     if s["provider"] in services.SERVERS:
-        return f"{s['provider']}|{_hostname(services.server_of(s))}"
+        host = _hostname(services.server_of(s))
+        # (SMS: the balance is asked for with the key, too)
+        left = _hostname(s.get("service_balance")) \
+            if s["provider"] == "sms" else ""
+        return f"{s['provider']}|{host}" + (
+            f"|{left}" if left and left != host else "")
     return s["provider"]
 
 
@@ -5620,29 +5711,27 @@ def dest_kind(dtype: str) -> str:
 def dest_group(dtype: str) -> str:
     """Which default a destination goes by (decided 26 Dec): "push", what
     shows on a phone (Home Assistant's app too); "email", for what matters
-    hours later; "webhook", every notification: the program that gets it
+    hours later, and SMS, where each one costs money; "webhook", every notification: the program that gets it
     decides what to do with it (a webhook, MQTT)."""
-    return "webhook" if dtype == "mqtt" else dest_kind(dtype)
+    return {"mqtt": "webhook", "sms": "email"}.get(dtype) or dest_kind(dtype)
 
 
 def dest_label(dtype: str) -> str:
     """A destination type's name in the page's list of them."""
     keys = {"email": "srv.set.type.email", "webhook": "srv.set.type.webhook",
             "discord": "srv.set.type.discord",
-            "discord_dm": "srv.set.type.discord_dm",
-            services.OTHER: "srv.svc.type.other"}
+            "discord_dm": "srv.set.type.discord_dm"}
     return i18n.t(keys[dtype]) if dtype in keys else type_name(dtype)
 
 
 def dest_types() -> List[Dict[str, Any]]:
     """The types as the page lists them: the popular ones, then the rest,
-    each group by name; Other (what is for everything else) last."""
+    each group by name."""
     return sorted(
         ({"type": t, "label": dest_label(t), "kind": dest_kind(t),
           "group": dest_group(t),
           "popular": t in DEST_POPULAR} for t in DEST_TYPES),
-        key=lambda d: (not d["popular"], d["type"] == services.OTHER,
-                       str(d["label"]).casefold()))
+        key=lambda d: (not d["popular"], str(d["label"]).casefold()))
 
 
 def type_name(dtype: str) -> str:
@@ -5650,8 +5739,7 @@ def type_name(dtype: str) -> str:
     is stored."""
     return {"email": "Email", "webhook": "Webhook",
             "discord": "Discord (server channel)",
-            "discord_dm": "Discord (direct message)",
-            services.OTHER: "Other (Apprise address)"}.get(
+            "discord_dm": "Discord (direct message)"}.get(
         dtype, PROVIDER_LABELS.get(dtype, dtype))
 
 
@@ -6038,6 +6126,26 @@ def email_views(s: Dict[str, Any]) -> List[Dict[str, Any]]:
     return [v for v in dest_views(s, "email") if email_configured(v)]
 
 
+def mail_untrusted(s: Dict[str, Any], shown: List[Dict[str, Any]],
+                   bad: Callable[[str], bool]) -> None:
+    """For the page: each email destination whose server's certificate
+    wasn't trusted at the last email (bad) says so at its checkbox. It is
+    sent to all the same: the certificate can be put right on the server."""
+    stored = {d.get("id"): d for d in s.get("destinations") or []
+              if d.get("type") == "email" and d.get("enabled")
+              and d.get("email_host")}
+    for i, d in enumerate(shown):
+        own = stored.get(d.get("id"))
+        if own and bad(email_url(view(dict(s, enabled=True), own))):
+            # (not in what is stored)
+            d = shown[i] = dict(d, problems=list(d.get("problems") or []))
+            only = not d.get("problem") or bool(d.get("problem_part"))
+            _also(d, i18n.t("srv.set.mail_untrusted"),
+                  "email_check_certificate", part=True)
+            if only:
+                d["problem_part"] = True
+
+
 def webhook_views(s: Dict[str, Any]) -> List[Dict[str, Any]]:
     return [v for v in dest_views(s, "webhook") if webhook_configured(v)]
 
@@ -6056,6 +6164,23 @@ def dest_ready(s: Dict[str, Any], d: Dict[str, Any]) -> bool:
     kind = dest_kind(d["type"])
     return push_configured(v) if kind == "push" else \
         email_configured(v) if kind == "email" else webhook_configured(v)
+
+
+def before_destinations(settings_path: str, secrets_path: str) -> bool:
+    """The settings are those of 0.4 or earlier (one push service, email
+    account and webhook), with somewhere to send to, and not saved by a
+    later version yet. False when the file can't be read."""
+    try:
+        cfg = read_ini(settings_path)
+        if not cfg.has_section(SECTION) or _dest_sections(cfg):
+            return False
+        legacy = parse_legacy(cfg[SECTION])
+        secrets = read_ini(secrets_path)
+        if secrets.has_section(SECRETS_SECTION):
+            legacy.update(legacy_secrets(dict(secrets[SECRETS_SECTION])))
+        return any(d.get("enabled") for d in migrate_destinations(legacy))
+    except Exception:
+        return False
 
 
 def migrate_destinations(legacy: Dict[str, Any], backup: bool = False
@@ -6492,7 +6617,7 @@ def mutes_row(rid: str) -> bool:
 
 def about_spools(rid: str) -> bool:
     """Whether this notification is about how much filament there is, so
-    that Spoolman is what helps (decided by the owner, 26 Dec 2026)."""
+    that Spoolman is what helps (decided on 26 Dec 2026)."""
     base = OPTION_KEYS.get(rid, rid)
     base = TEMPLATE[base][1] if base in TEMPLATE else base
     return base in ROW and ROW[base][6] in ("spoolman", "refill")
@@ -6622,7 +6747,7 @@ def query(params: Dict[str, Any]) -> str:
 
 
 def row_url(s: Dict[str, Any], rid: str, priority: str, env: Env) -> str:
-    """Apprise URL for one notification row."""
+    """The address for one notification row (sending.py)."""
     if s["provider"] in LABELLED_SERVICES:
         return services.row_url(s, priority, button_items(s, rid, env))
     btns = links(s, rid, env)
@@ -6649,10 +6774,7 @@ def row_url(s: Dict[str, Any], rid: str, priority: str, env: Env) -> str:
                 f"?{query(params)}")
     if s["provider"] == "telegram":
         # Sent as HTML, links in the text (the component adds them);
-        # image=no: no Apprise icon; content=after: text under the picture
-        params = {"format": "html", "image": "no", "content": "after",
-                  "preview": "no", "detect": "no",
-                  "silent": "yes" if priority in TELEGRAM_SILENT else "no"}
+        params = {"silent": "yes" if priority in TELEGRAM_SILENT else "no"}
         return (f"tgram://{s['secret']}/{quote(s['telegram_chat'], safe='@-')}"
                 f"?{query(params)}")
     if s["provider"] in ("discord", "discord_dm"):
@@ -6673,73 +6795,32 @@ def row_url(s: Dict[str, Any], rid: str, priority: str, env: Env) -> str:
             params["ping"] = s["discord_mention"]
         return f"discordwh://{m.group(1)}/{m.group(2)}?{query(params)}"
     u = urlparse(s["server"])
-    scheme = "ntfys" if u.scheme == "https" else "ntfy"
-    # (private: this server only. Without it Apprise takes one it can't read,
-    # http://192.168.1.300 say, for a topic at ntfy.sh, and sends there)
-    params = {"image": "no", "priority": priority, "mode": "private"}
+    params = {"secure": "yes" if u.scheme == "https" else "no",
+              "priority": priority}
     items = button_items(s, rid, env)
     if items:
         params["actions"] = ntfy_actions(items)
-    if not (env.ntfy_token if env is not None else True) or \
-            s["auth"] == "basic" and not (
-                s["username"] + s["secret"]).isascii():
-        # An Apprise whose ntfy can't authenticate (1.2.0), or a password
-        # with letters it would send wrong (ü, a Hebrew one): pushraker's own
-        # sender (pushraker.ntfy), every auth mode alike
-        own = {"secure": "yes" if u.scheme == "https" else "no",
-               "priority": priority}
-        if "actions" in params:
-            own["actions"] = params["actions"]
-        if s["auth"] == "basic":
-            own.update(user=s["username"], **{"pass": s["secret"]})
-            if s["secret"] != s["secret"].strip():
-                # (Apprise takes the spaces off a value's ends)
-                own.update(quoted="pass", **{"pass": f'"{s["secret"]}"'})
-        elif s["auth"] == "token":
-            own["token"] = s["secret"]
-        return f"pntfy://{u.netloc}/{s['topic']}?{query(own)}"
-    userinfo = ""
-    extra = ""
     if s["auth"] == "basic":
-        userinfo = (quote(s["username"], safe="") + ":" +
-                    quote(s["secret"], safe="") + "@")
+        params.update(user=s["username"], **{"pass": s["secret"]})
     elif s["auth"] == "token":
-        extra = "&token=" + quote(s["secret"], safe="")
-    return (f"{scheme}://{userinfo}{u.netloc}/{s['topic']}?{query(params)}"
-            f"{extra}")
+        params["token"] = s["secret"]
+    return f"pntfy://{u.netloc}/{s['topic']}?{query(params)}"
 
 
 # What a webhook's "event" calls each of Progress's marks: by its place, as
 # the percentage can be changed (progress_25 and so on before 0.5.0b3)
 WEBHOOK_EVENTS = {f"progress_{m}": f"progress_{x}"
                   for m, x in zip(PROGRESS_MARKS, "abc")}
-# A webhook's own fields: Pushraker's two and Apprise's
+# A webhook's own fields
 WEBHOOK_FIELDS = ("event", "printer", "version", "title", "message",
                   "attachments", "type")
 
 
 def webhook_url(s: Dict[str, Any], rid: str, env: Env) -> str:
-    """Apprise JSON URL for the webhook: POSTs {"title", "message", "type",
+    """The webhook's address: it is sent {"title", "message", "type",
     "attachments": [image as base64], "event": <notification>, "printer":
-    <name>}. The webhook's own query parameters are kept (Apprise sends
-    "-name" parameters as-is)."""
-    u = urlparse(s["webhook_url"])
-    scheme = "jsons" if u.scheme == "https" else "json"
-    # urlparse leaves userinfo percent-encoded: keep it as given
-    userinfo = u.netloc.rsplit("@", 1)[0] + "@" if "@" in u.netloc else ""
-    host = u.netloc.rsplit("@", 1)[-1]      # keeps IPv6 brackets and port
-    own = [f"-{k}={v}" for k, v in
-           (part.split("=", 1) if "=" in part else (part, "")
-            for part in u.query.split("&") if part)]
-    base = (f"{scheme}://{userinfo}{host}{u.path or '/'}"
-            + ("?" + "&".join(own) if own else ""))
+    <name>} (webhooksend.py)."""
     event = WEBHOOK_EVENTS.get(rid, rid)
-
-    def twice(v: str) -> str:
-        """(Apprise decodes these fields twice: "50%20off" lost its %)"""
-        return quote(quote(v, safe="") if "%" in v else v, safe="")
-    params = [f":event={quote(event, safe='')}",
-              f":printer={twice(s['name'])}"]
     # The links, as fields (a webhook has no buttons)
     # (named as they always were: an MMU's panel by the unit's own name)
     names = {"Web UI": "web_ui", "Live Camera": "live_camera",
@@ -6772,42 +6853,26 @@ def webhook_url(s: Dict[str, Any], rid: str, env: Env) -> str:
                         and f"{c.get('id')}_{name}" not in fields), "button")
             name = f"{cid}_{name}"
         fields[name] = url
-    if not webhook.plain(s["webhook_url"]):
-        return webhook.url(s["webhook_url"], dict(
-            event=event, printer=s["name"], **fields))
-    params += [f":{k}={twice(url)}" for k, url in fields.items()]
-    return base + ("&" if own else "?") + "&".join(params)
-
-
-def _apprise_major() -> int:
-    try:
-        import apprise
-        return int(str(apprise.__version__).split(".")[0])
-    except Exception:
-        return 0
+    return webhook.url(s["webhook_url"], dict(
+        event=event, printer=s["name"], **fields))
 
 
 def email_url(s: Dict[str, Any], inline: bool = True) -> str:
-    """Apprise URL for email (SMTP). inline: the image shown in the HTML
+    """The address for email (mailsend.py). inline: the image shown in the HTML
     card (a backup file goes as a plain attachment)."""
     scheme = "mailto" if s["email_security"] == "none" else "mailtos"
     userinfo = ""
     if s["email_username"]:
         userinfo = (quote(s["email_username"], safe="") + ":" +
                     quote(s["email_password"], safe="") + "@")
-    # HTML card (pushraker.email_html) with the image inline; Apprise adds
-    # a plain-text version
-    params = {"from": s["email_from"], "to": ",".join(addresses.sendable(s["email_to"])),
-              "format": "html", "inline": "yes" if inline else "no"}
-    # The sender's name: from="Name <address>" where Apprise has
-    # deprecated name= (2.x); name= on the older ones printers ship
-    # (the Hi's 1.2.0)
-    if _apprise_major() >= 2:
-        params["from"] = f"Pushraker <{s['email_from']}>"
-    else:
-        params["name"] = "Pushraker"
+    params = {"from": s["email_from"], "name": "Pushraker",
+              "to": ",".join(addresses.sendable(s["email_to"])),
+              "inline": "yes" if inline else "no"}
     if s["email_security"] != "none":
         params["mode"] = s["email_security"]
+        if checks_for(s["email_host"],
+                      s.get("email_check_certificate")) == "false":
+            params["verify"] = "no"
     return (f"{scheme}://{userinfo}{s['email_host']}:{s['email_port']}"
             f"?{query(params)}")
 
@@ -6827,7 +6892,7 @@ RESET_SECTIONS: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...]]] = {
                "filament_change_events", "complete_objects",
                "filament_low_percent", "filament_low_grams",
                "filament_unknown", "progress_marks", "progress_values",
-               "progress_update", "driver_temp", "bed_cool_temp", "reconnect_minutes",
+               "progress_over", "progress_update", "driver_temp", "bed_cool_temp", "reconnect_minutes",
                "upcoming_pause_layers", "maintenance_repeat_days",
                "maintenance_repeat_times",
                "report_interval", "dryer_humidity", "mmu_humidity",
@@ -7094,6 +7159,10 @@ def restore_destinations(theirs: Any, here: List[Dict[str, Any]]
     stays as it is: a restore adds and overwrites, it never deletes."""
     if not isinstance(theirs, list):
         raise ConfigError(i18n.t("srv.set.backup.dest_damaged"))
+    # (0.5.0b3 had a type more, "apprise", for any address of Apprise's:
+    # the rest of such a backup is restored)
+    theirs = [d for d in theirs if not isinstance(d, dict)
+              or d.get("type") != "apprise"]
     ids = dest_map(theirs, here)
     used = set(ids.values()) | {h["id"] for h in here}
     new: Dict[str, Dict[str, Any]] = {}
@@ -7733,7 +7802,8 @@ NOTIFICATION_FORMAT = 1
 ROW_OPTIONS: Dict[str, Tuple[str, ...]] = {
     "first_layer": ("layers_complete", "first_layer_objects"),
     "complete": ("complete_objects",),
-    "progress": ("progress_marks", "progress_values", "progress_update"),
+    "progress": ("progress_marks", "progress_values", "progress_over",
+                 "progress_update"),
     "status_report": ("report_interval",),
     "bed_cooled": ("bed_cool_temp",),
     "reconnected": ("reconnect_minutes",),
@@ -8366,6 +8436,7 @@ def render_options(s: Dict[str, Any], env: Env) -> Dict[str, str]:
         out["reconnect_minutes"] = str(s["reconnect_minutes"])
     if "upcoming_pause" in rows:
         out["upcoming_pause_layers"] = str(s["upcoming_pause_layers"])
+    out["progress_over"] = str(s["progress_over"])
     if "status_report" in rows:
         out["report_interval"] = str(s["report_interval"])
     if "dryer_humid" in rows:
@@ -8435,7 +8506,7 @@ def render_options(s: Dict[str, Any], env: Env) -> Dict[str, str]:
 
     def push(rid: str, prio: str, kind: str) -> str:
         return "\n".join(
-            f"{'none' if v['provider'] in ('gotify', 'bark') else kind}, "
+            f"{'none' if v['provider'] in ('gotify', 'bark', 'sms') else kind}, "
             f"{row_url(v, rid, prio, env)}" for v in _views_to(cur[0][0], to))
 
     def push_urls(rid: str, prio: str) -> str:
@@ -8647,10 +8718,11 @@ def discord_find_user(s: Dict[str, Any]) -> str:
     return line
 
 
-def dest_lookups(s: Dict[str, Any]) -> List[str]:
+def dest_lookups(s: Dict[str, Any]) -> Dict[str, Tuple[str, str]]:
     """What the page can't fill in, for each destination that's on: the
-    Telegram chat, the Discord bot's owner. Lines for the user."""
-    lines = []
+    Telegram chat, the Discord bot's owner. {destination's id: (what was
+    found, a line for its page that says whose it is)}."""
+    lines: Dict[str, Tuple[str, str]] = {}
     for d in s.get("destinations") or []:
         # (one whose lookup failed before: tried again)
         if not d["enabled"] or d["type"] not in LOOKED_UP or (
@@ -8681,8 +8753,13 @@ def dest_lookups(s: Dict[str, Any]) -> List[str]:
         if not had:
             # (what was found; one of this printer's own stays its own)
             d[field] = v[field]
+            # ...kept as this printer's own: the destination is shared, and
+            # the next printer's save doesn't have it
+            if v[field]:
+                s["dest_channels"] = dict(s.get("dest_channels") or {},
+                                          **{d["id"]: v[field]})
         if line:
-            lines.append(line)
+            lines[d["id"]] = (str(v[field] or ""), line)
     return lines
 
 
@@ -8761,6 +8838,7 @@ def public_view(s: Dict[str, Any], env: Env, busy: bool,
         "progress_marks": list(PROGRESS_MARKS),
         "time_methods": env.time_methods,
         "time_default": env.time_default,
+        "time_note": env.time_note,
         # The language of the default texts below: said again when the
         # page saves, as it may have changed meanwhile (the request's: a
         # page opened in another language has its texts too)

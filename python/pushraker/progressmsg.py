@@ -6,7 +6,7 @@
 itself", progress_update): sent once with post(), then changed with edit().
 Discord (a channel's webhook, a bot's direct message) and Telegram only.
 
-The other notifications go through Apprise, which doesn't say what id a
+The other notifications go through sending.py, which doesn't say what id a
 message got; these are sent here, one request at a time, never retried
 here (component.py: the next update is the retry). Blocking: in a thread.
 
@@ -25,20 +25,15 @@ Nothing logged or returned holds an address: they have the token in them."""
 from __future__ import annotations
 
 import hashlib
-import html
 import json
 import os
-import re
 import urllib.parse
 from typing import Any, Dict, NamedTuple, Optional, Tuple
 
-import requests
-
-from . import answers, discord, settings
+from . import answers, discord, sending, settings, web
 
 TIMEOUT = (10., 40.)        # connect, read
 SCHEMES = ("tgram", "discordwh", "discorddm")
-CAPTION_MAX = 1024          # Telegram: the text of a message with a picture
 # Discord's error codes: opcodes-and-status-codes
 UNKNOWN_MESSAGE = 10008
 OLD_EDITS = 30046
@@ -88,26 +83,20 @@ def key(a: Address) -> str:
     return hashlib.sha256("\n".join(a[:4]).encode()).hexdigest()[:16]
 
 
-def visible(text: str) -> int:
-    """A Telegram text's length as it counts it: without its tags."""
-    return len(html.unescape(re.sub(r"<[^>]+>", "", text)).encode(
-        "utf-16-le")) // 2
-
-
 def _request(method: str, url: str, token: str, **kw: Any
-             ) -> Tuple[Optional[requests.Response], str]:
+             ) -> Tuple[Optional[web.Response], str]:
     headers = {"User-Agent": discord.USER_AGENT}
     if token:
         headers["Authorization"] = f"Bot {token}"
     try:
         with answers.limited():
-            return requests.request(method, url, headers=headers,
+            return web.request(method, url, headers=headers,
                                     timeout=TIMEOUT, **kw), ""
-    except requests.RequestException as e:
-        return None, discord._why(e)
+    except web.RequestException as e:
+        return None, sending.why(e)
 
 
-def _json(r: requests.Response) -> Dict[str, Any]:
+def _json(r: web.Response) -> Dict[str, Any]:
     try:
         data = r.json()
     except ValueError:
@@ -149,7 +138,7 @@ def _discord_place(a: Address) -> Tuple[str, str, Result]:
     return f"{discord.API}/channels/{channel}/messages", a.token, Result()
 
 
-def _discord_failed(r: requests.Response) -> Result:
+def _discord_failed(r: web.Response) -> Result:
     data = _json(r)
     code = int(_seconds(data.get("code")))
     cause = f"HTTP {r.status_code}, {data.get('message') or 'error'}"

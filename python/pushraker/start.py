@@ -4,7 +4,7 @@
 
 """How Moonraker loads Pushraker on a printer: the start is counted
 (bootguard.py) before anything heavy is imported, so a start that dies
-while Apprise, Pillow or a compiled package loads (out of memory, an
+while Pillow, Jinja2 or a compiled package loads (out of memory, an
 instruction the processor doesn't have) counts too, and after a few
 Pushraker is paused with none of that imported.
 
@@ -23,6 +23,7 @@ import importlib
 import logging
 import os
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Tuple
 
 from . import bootguard, compat, door, i18n
@@ -98,6 +99,27 @@ def _handlers(mods: Dict[str, Any]) -> List[Tuple[logging.Logger, Any]]:
     return out
 
 
+def _let_go(mods: Dict[str, Any]) -> None:
+    """The version before, once another has taken its place: its threads
+    (each pool ends once what it has begun or been given is done: nothing
+    that is being sent is cut off) and its filters on Python's loggers. They
+    would stay for as long as Moonraker runs, and all of it in memory with
+    them."""
+    for mod in list(mods.values()):
+        for thing in list(vars(mod).values()):
+            if isinstance(thing, ThreadPoolExecutor):
+                thing.shutdown(wait=False)
+    for lg in [logging.getLogger()] + [
+            x for x in list(logging.Logger.manager.loggerDict.values())
+            if isinstance(x, logging.Logger)]:
+        for f in list(lg.filters):
+            of = f if hasattr(f, "__globals__") else type(f)
+            mod = mods.get(getattr(of, "__module__", ""))
+            if mod is not None and getattr(mod, getattr(
+                    of, "__name__", ""), None) is of:
+                lg.removeFilter(f)
+
+
 def load_component(config: Any) -> Any:
     """What Moonraker's file for Pushraker calls. Moonraker restarts
     within the same process, which keeps every module it imported: after
@@ -110,9 +132,6 @@ def load_component(config: Any) -> Any:
         return now.load(config)         # type: ignore[union-attr]
     old = _ours()
     was = _handlers(old)
-    # (what sends for Apprise: compat.sender)
-    senders = getattr(sys.modules.get("apprise"), "_pushraker_senders", {})
-    sent_by = dict(senders)
     logging.info("[pushraker] its files changed: loading them")
     for n in old:
         sys.modules.pop(n, None)
@@ -129,7 +148,6 @@ def load_component(config: Any) -> Any:
         for n in _ours():
             sys.modules.pop(n, None)
         sys.modules.update(old)
-        senders.update(sent_by)
         last = now if now is not None else sys.modules[__name__]
         last.UNLOADED = e               # type: ignore[attr-defined]
         return last.load(config)        # type: ignore[attr-defined]
@@ -140,6 +158,7 @@ def load_component(config: Any) -> Any:
             h.close()
         except Exception:
             pass
+    _let_go(old)
     return out
 
 

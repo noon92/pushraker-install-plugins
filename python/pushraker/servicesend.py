@@ -2,19 +2,17 @@
 # SPDX-PackageHomePage: https://github.com/noon92/pushraker
 # SPDX-FileCopyrightText: Copyright (c) 2026 @noon92
 
-"""Sends to Slack, Matrix, Signal, Home Assistant, Bark and MQTT, as each one's own documentation says: one
-Apprise sender, psvc:// (services.py has the address, and why these aren't
-sent by Apprise's own services).
+"""Sends to Slack, Matrix, Signal, Home Assistant, Bark, MQTT and SMS, as each
+one's own documentation says: one sender, psvc:// (services.py has the
+address).
 
 What a service answers never reaches the log with an address or a token
-in it: requests puts both in its exceptions, so only the kind of failure
-is logged.
+in it: only the kind of a failure is logged.
 
 This file may be distributed under the terms of the GNU GPLv3 license."""
 
 from __future__ import annotations
 
-import base64
 import datetime
 import hashlib
 import html
@@ -23,21 +21,23 @@ import json
 import logging
 import os
 import re
-import socket
 import ssl
+import threading
 import time
+import unicodedata
 import uuid
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
-import requests
-
-from . import answers, arrived, compat, i18n, mqtt
+from . import answers, arrived, i18n, mqtt, sending, services, web
+from .sending import why
 from .services import (CAUSES, LABELS, NO_PICTURE, SCHEMA,
                        _slack_escape, matrix_room, people, slack_channel)
 
 TIMEOUT = (10., 60.)      # connect, read: same as the component
-log = logging.getLogger("apprise")
+log = logging.getLogger(sending.LOG)
+# This thread's address says that no certificate is checked (sending.tls)
+_unchecked = threading.local()
 
 
 class Fail(Exception):
@@ -49,7 +49,8 @@ class Fail(Exception):
         super().__init__(cause or str(code))
         self.cause, self.code, self.said = cause, code, said
         self.again = again if again is not None else (
-            cause in ("busy", "odd") or not cause and code in (0, 408, 425)
+            cause in ("busy", "odd", "page")
+            or not cause and code in (0, 408, 425)
             or code >= 500)
 
 
@@ -57,36 +58,6 @@ def _tidy(said: Any) -> str:
     """A service's own words for the log: short, and no phone number."""
     text = re.sub(r"\s+", " ", str(said or "")).strip()[:200]
     return re.sub(r"\+\d{6,15}", "<number>", text)
-
-
-def _why(e: Exception) -> str:
-    """A request that failed, in the words component.short_cause knows
-    (requests puts the address, and so a token, in the exception's)."""
-    low = str(e).lower()
-    if isinstance(e, requests.Timeout):
-        return "timed out"
-    if isinstance(e, requests.exceptions.SSLError):
-        return "SSL error"
-    if "refused" in low:
-        return "connection refused"
-    if "resolve" in low or "getaddrinfo" in low or "not known" in low:
-        return "failed to resolve"
-    if isinstance(e, requests.ConnectionError):
-        return "could not connect"
-    return type(e).__name__
-
-
-def _why_os(e: OSError) -> str:
-    """The same, of a connection made here."""
-    if isinstance(e, socket.gaierror):
-        return "failed to resolve"
-    if isinstance(e, (socket.timeout, TimeoutError)):
-        return "timed out"
-    if isinstance(e, ConnectionRefusedError):
-        return "connection refused"
-    if isinstance(e, ssl.SSLError):
-        return "SSL error"
-    return "could not connect"
 
 
 # ---- sending --------------------------------------------------------------
@@ -105,17 +76,19 @@ class Job(NamedTuple):
     title: str
     body: str
     picture: Optional[str]  # its file
+    names: Dict[str, str] = {}      # SMS: its provider's field names
 
 
 def _call(method: str, url: str, headers: Optional[Dict[str, str]] = None,
-          **kw: Any) -> requests.Response:
+          **kw: Any) -> web.Response:
     """A request. Never sent on to another address: that would hand the
     token to it (or turn a POST into a GET)."""
     with answers.limited():
-        r = requests.request(
+        r = web.request(
             method, url, headers=dict({"User-Agent": "pushraker"},
                                       **(headers or {})),
-            timeout=TIMEOUT, allow_redirects=False, **kw)
+            timeout=TIMEOUT, allow_redirects=False,
+            **getattr(_unchecked, "tls", {}), **kw)
     if 300 <= r.status_code < 400:
         raise Fail("moved")
     if r.status_code == 429:
@@ -125,21 +98,29 @@ def _call(method: str, url: str, headers: Optional[Dict[str, str]] = None,
     return r
 
 
-def _data(r: requests.Response) -> Dict[str, Any]:
+def _json(r: web.Response) -> Any:
     try:
-        got = r.json()
+        return r.json()
     except ValueError:
-        got = None
+        return None
+
+
+def _data(r: web.Response) -> Dict[str, Any]:
+    got = _json(r)
     return got if isinstance(got, dict) else {}
 
 
-def _answer(r: requests.Response) -> Dict[str, Any]:
-    """A good answer's JSON. Something that isn't JSON came from another
-    program: the address is wrong."""
-    got = _data(r)
-    if not got:
-        raise Fail("odd", again=False)
-    return got
+def _good(r: web.Response) -> bool:
+    return 200 <= r.status_code < 300
+
+
+def _answer(r: web.Response) -> Dict[str, Any]:
+    """A good answer's JSON ({}: it has none, or stopped partway). Not a web
+    page: the address is wrong, or a hotspot's page answers for every
+    address."""
+    if answers.is_page(r):
+        raise Fail("page")
+    return _data(r)
 
 
 def _bearer(job: Job) -> Dict[str, str]:
@@ -187,11 +168,12 @@ def _slack(job: Job) -> None:
     (files.getUploadURLExternal, the upload, files.completeUploadExternal,
     whose initial_comment is the text)."""
     def ask(method: str, **kw: Any) -> Dict[str, Any]:
-        r = _call("POST", f"{job.at}/api/{method}", _bearer(job), **kw)
-        if r.status_code != 200:
+        r = _call("POST", f"{job.at}/api/{method}", _bearer(job),
+                  harmless=method == "files.getUploadURLExternal", **kw)
+        if not _good(r):
             raise Fail(code=r.status_code)
         got = _answer(r)
-        if not got.get("ok"):
+        if got.get("ok") is False:
             error = str(got.get("error") or "")
             raise Fail(next((c for c, all_ in SLACK_CAUSES.items()
                              if error in all_), ""), 400, error)
@@ -209,11 +191,15 @@ def _slack(job: Job) -> None:
     name = os.path.basename(job.picture)
     slot = ask("files.getUploadURLExternal", data={
         "filename": name, "length": str(os.path.getsize(job.picture))})
+    if not slot.get("upload_url") or not slot.get("file_id"):
+        raise Fail("odd", again=False)      # (the text goes without it)
     with open(job.picture, "rb") as f:
-        r = _call("POST", str(slot.get("upload_url") or ""),
-                  {"Content-Type": "application/octet-stream"}, data=f)
-    if r.status_code != 200:
+        r = _call("POST", str(slot["upload_url"]),
+                  {"Content-Type": "application/octet-stream"}, data=f,
+                  harmless=True)
+    if not _good(r):
         raise Fail(code=r.status_code)
+    _answer(r)
     done = {"files": [{"id": slot.get("file_id"), "title": job.title[:200]}],
             "initial_comment": text}
     # (a person has no channel until something was sent to them)
@@ -233,17 +219,19 @@ def _matrix(job: Job) -> None:
     uploaded first, so that a server refusing it refuses the message."""
     def ask(method: str, path: str, **kw: Any) -> Dict[str, Any]:
         headers = dict(_bearer(job), **kw.pop("headers", {}))
-        r = _call(method, f"{job.at}/_matrix/{path}", headers, **kw)
-        if r.status_code == 200:
-            return _answer(r)
-        got = _data(r)
+        r = _call(method, f"{job.at}/_matrix/{path}", headers,
+                  harmless=True, **kw)      # (a message has its own ID)
+        got = _answer(r) if _good(r) else _data(r)
         code = str(got.get("errcode") or "")
+        if _good(r) and not code:
+            return got
         cause = {"M_UNKNOWN_TOKEN": "expired", "M_MISSING_TOKEN": "token",
                  "M_NOT_FOUND": "channel", "M_FORBIDDEN": "invite",
                  "M_INVALID_PARAM": "channel" if "/join/" in path else "",
                  "M_LIMIT_EXCEEDED": "busy", "M_TOO_LARGE": "large"}.get(
                      code, "token" if r.status_code == 401 else
-                     "odd" if not code and r.status_code < 500 else "")
+                     "odd" if _good(r) or not code and r.status_code < 500
+                     else "")
         raise Fail(cause, r.status_code, str(got.get("error") or ""),
                    again=False if cause == "odd" else None)
     room, thread = matrix_room(job.to)
@@ -300,10 +288,10 @@ def _matrix(job: Job) -> None:
                             "url": address,
                             "info": {"mimetype": _mime(job.picture),
                                      "size": os.path.getsize(job.picture)}})
-        except (Fail, requests.RequestException) as e:
+        except (Fail, web.RequestException) as e:
             # The text is there: not all of it again for the picture
             log.warning("Matrix: %s (%s)", NO_PICTURE, e.said if isinstance(
-                e, Fail) else _why(e))
+                e, Fail) else why(e))
 
 
 def plain(text: str) -> str:
@@ -320,10 +308,11 @@ def _signal(job: Job) -> None:
         "message": "\n".join(x for x in (job.title, job.body) if x)}
     if job.picture:
         with open(job.picture, "rb") as f:
-            msg["base64_attachments"] = [
-                base64.b64encode(f.read()).decode("ascii")]
-    r = _call("POST", f"{job.at}/v2/send", json=msg)
-    if r.status_code in (200, 201):
+            msg["base64_attachments"] = [web.Base64(f)]
+            r = _call("POST", f"{job.at}/v2/send", json=msg)
+    else:
+        r = _call("POST", f"{job.at}/v2/send", json=msg)
+    if _good(r) and not _answer(r).get("error"):
         return
     said = str(_data(r).get("error") or "")
     low = said.lower()
@@ -333,8 +322,8 @@ def _signal(job: Job) -> None:
             "no such account" in low:
         raise Fail("number" if job.who in said or "account" in low
                    else "recipient", r.status_code, said)
-    if not said and r.status_code < 500:
-        raise Fail("odd", r.status_code, again=False)
+    if _good(r) or not said and r.status_code < 500:
+        raise Fail("odd", r.status_code, said, again=False)
     raise Fail(code=r.status_code, said=said)
 
 
@@ -389,8 +378,9 @@ def _homeassistant(job: Job) -> None:
                       "upload", _bearer(job), data={
                           "media_content_id":
                           "media-source://media_source/local/."},
-                      files={"file": (name, f, _mime(job.picture))})
-        if r.status_code != 200:
+                      files={"file": (name, f, _mime(job.picture))},
+                      harmless=True)
+        if not _good(r):
             # (not an administrator's, no media folder: the text only)
             raise Fail(code=r.status_code, again=r.status_code >= 500
                        and r.status_code != 500)
@@ -403,11 +393,8 @@ def _homeassistant(job: Job) -> None:
                 f"[{t}]({u})" for t, u in job.buttons[:3])
     r = _call("POST", f"{job.at}/api/services/notify/{action}", _bearer(job),
               json=said)
-    if r.status_code in (200, 201):
-        try:
-            r.json()
-        except ValueError:
-            raise Fail("odd", again=False)
+    if _good(r):
+        _answer(r)
         return
     raise Fail({401: "token", 400: "action", 404: "address"}.get(
         r.status_code, ""), r.status_code, str(_data(r).get("message") or ""))
@@ -423,8 +410,9 @@ def _bark(job: Job) -> None:
     if job.buttons:
         msg["url"] = job.buttons[0][1]
     r = _call("POST", f"{job.at}/push", json=msg)
-    got = _data(r)
-    if r.status_code == 200 and got.get("code") == 200:
+    got = _answer(r) if _good(r) else _data(r)
+    code = got.get("code")
+    if _good(r) and not (isinstance(code, int) and code >= 400):
         return
     said = str(got.get("message") or "")
     if "device" in said.lower() and r.status_code in (200, 400):
@@ -466,31 +454,214 @@ def _mqtt(job: Job) -> None:
     try:
         mqtt.send(job.at, job.who, job.key,
                   ([(f"{job.to}/picture", shot)] if shot else [])
-                  + [(job.to, text)])
+                  + [(job.to, text)], **getattr(_unchecked, "tls", {}))
     except mqtt.Refused as e:
         raise Fail(e.why, again=e.why == "busy")
-    except ssl.SSLCertVerificationError:
-        raise Fail("certificate")
+    except ssl.SSLCertVerificationError as e:
+        why_ = services.cert_cause(e, "certificate")
+        if not why_:
+            raise           # ("SSL error")
+        raise Fail(why_, again=why_ != "certificate")
+    except OSError:
+        if shot and len(shot) > mqtt.PACKET_USUAL:
+            # (perhaps too large for it: Mosquitto hangs up then. The text
+            # at once; if it can't be reached at all, that says so)
+            raise Fail("large", again=False) from None
+        raise
+
+
+# What an SMS holds 160 of (GSM 7-bit, 3GPP TS 23.038); those after it take
+# the room of two
+_GSM = frozenset("@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞÆæßÉ !\"#¤%&'()*+,-./0123456789"
+                 ":;<=>?¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿"
+                 "abcdefghijklmnopqrstuvwxyzäöñüà")
+_GSM_TWO = frozenset("^{}\\[~]|€")
+# One of these alone would leave room for 70 characters in place of 160
+_GSM_AS = {"…": "...", "–": "-", "—": "-", "‘": "'", "’": "'", "“": '"',
+           "”": '"', "·": "-", "•": "-", "→": "->", "×": "x", "°": "",
+           "\u00a0": " ", "\u202f": " "}
+
+
+def _latin(text: str) -> bool:
+    return all(c in _GSM or c in _GSM_TWO for c in text)
+
+
+def _sms_count(text: str) -> int:
+    """How many SMSs a text takes: 160 Latin characters fit in one, or 153 in
+    each of several; 70 and 67 of any others. A character that takes the room
+    of two isn't split between two of them."""
+    latin = _latin(text)
+    wide = [2 if (c in _GSM_TWO if latin else c > "\uffff") else 1 for c in text]
+    if sum(wide) <= (160 if latin else 70):
+        return 1
+    each, count, used = 153 if latin else 67, 1, 0
+    for w in wide:
+        if used + w > each:
+            count, used = count + 1, 0
+        used += w
+    return count
+
+
+def _sms_fit(text: str, parts: int) -> str:
+    """The text without its emoji, cut to so many SMSs."""
+    text = "".join(c for c in text if c not in "\ufe0e\ufe0f\u200d\u20e3"
+                   and not (c >= "\u2190" and unicodedata.category(c)
+                            in ("So", "Sk")))
+    text = re.sub(r"[ \t]+", " ", re.sub(r"(?m)^[ \t]+", "", text)).strip()
+    plain = "".join(_GSM_AS.get(c, c) for c in text)
+    if _latin(plain):
+        text = plain
+
+    def fits(x: str) -> bool:
+        return _sms_count(x) <= parts
+    if fits(text):
+        return text
+    # (the start of a Russian text can be all Latin: each length is measured)
+    low, high = 0, len(text)
+    while low < high:
+        mid = (low + high + 1) // 2
+        if fits(text[:mid].rstrip() + "..."):
+            low = mid
+        else:
+            high = mid - 1
+    return text[:low].rstrip() + "..."
+
+
+def _sms_login(name: Dict[str, str], key: str
+               ) -> Tuple[Dict[str, str], Dict[str, Any]]:
+    """(headers, fields) that every request to an SMS provider has: the key,
+    and the fields of its own it asks for."""
+    data = services.sms_extra(name.get("extra") or "",
+                              name.get("format") != "form") or {}
+    if name["key"].lower() == "authorization":
+        return {"Authorization": key}, data
+    return {}, dict(data, **{name["key"]: key})
+
+
+def _sms_said(r: web.Response, name: Dict[str, str], key: str,
+              *who: str) -> str:
+    """What the provider answered, without what is private in it: the key (its
+    last word too, without "Bearer"), the provider's own fields (a password
+    can be one), and the numbers, with + or without. Longest first."""
+    said = r.content[:2000].decode("utf-8", "replace").replace("\\/", "/")
+    extra = services.sms_extra(name.get("extra") or "", False) or {}
+    private = {key, key.split(" ")[-1]} | {
+        str(x) for x in extra.values() if len(str(x)) >= 5
+        and str(x).lower() != "false"}
+    for x in who:
+        private |= {x, x.lstrip("+")}
+    for x in sorted((x for x in private if x), key=len, reverse=True):
+        said = said.replace(x, "***")
+    return said
+
+
+_SMS_PAGE = re.compile(rb"<(?:!doctype\s+html|html|head|body)\b", re.I)
+
+
+def _begins_as_page(text: bytes) -> bool:
+    """Whether an answer begins as a web page does, after an XML line and
+    comments (taken off one by one: a pattern for all of them can take
+    forever)."""
+    text = text[:2000].lstrip(b"\xef\xbb\xbf \t\r\n")
+    for start, end in [(b"<?xml", b">")] + [(b"<!--", b"-->")] * 20:
+        if text.startswith(start):
+            text = text.partition(end)[2].lstrip()
+    return bool(_SMS_PAGE.match(text))
+
+
+def _sms_refused(r: web.Response) -> bool:
+    """A 2xx whose own words say that nothing was sent: "success": false
+    ("ok" with some), or a list of messages with an error in each. Only what
+    can't mean anything else: a message sent and taken for a failure would be
+    sent, and paid for, again."""
+    try:
+        got = json.loads(r.content[:20000].decode("utf-8-sig"))
+    except (ValueError, RecursionError):
+        return False
+    if isinstance(got, list) and len(got) == 1:
+        got = got[0]
+    if not isinstance(got, dict):
+        return False
+    said = {str(k).lower(): v for k, v in got.items()}
+    if any(said.get(k) is False or str(said.get(k)).lower() == "false"
+           for k in ("success", "ok")):
+        return True
+    each = said.get("messages")
+    return isinstance(each, list) and bool(each) and all(
+        isinstance(m, dict) and bool(m.get("error-text")) for m in each)
+
+
+def _sms_body(name: Dict[str, str], data: Dict[str, Any]) -> Dict[str, Any]:
+    return {"data" if name.get("format") == "form" else "json": data}
+
+
+def _sms(job: Job) -> None:
+    """The key, the sender, the recipient and the text, under the names its
+    provider has for them. There is no standard for what one answers: a 2xx
+    is a message sent unless it says that it isn't (_sms_refused), and what
+    it answered is logged as it is."""
+    name = job.names
+    headers, data = _sms_login(name, job.key)
+    data[name["to"]] = job.to
+    data[name["text"]] = _sms_fit(
+        job.title + "\n" + job.body, int(name.get("parts") or 2))
+    if job.who:
+        data[name["who"]] = job.who
+    r = _call("POST", job.at, headers, **_sms_body(name, data))
+    said = _sms_said(r, name, job.key, job.to, job.who)
+    if r.status_code in (500, 502, 504) or r.status_code >= 520:
+        # (a server that failed at it, or a gateway that lost its server:
+        # the message may have gone out. Like one without an answer, it isn't
+        # sent, and paid for, again and again for ten minutes)
+        arrived.no_answer()
+        raise Fail(code=r.status_code, said=said)
+    if not _good(r):
+        raise Fail(code=r.status_code, said=said)
+    if _begins_as_page(r.content):
+        # (a login page or a wrong address. Only what begins as a page does:
+        # many a simple provider answers "OK<br>" and calls it HTML)
+        arrived.no_answer()
+        raise Fail("page", said=said)
+    if _sms_refused(r):
+        raise Fail("sms_refused", code=r.status_code, said=said, again=True)
+    log.info("%s%d %s", services.SMS_SAID, r.status_code, _tidy(said))
+
+
+def sms_balance(d: Dict[str, Any]) -> str:
+    """What the provider's balance address answers, as it is. Some take the
+    key as they do for a message, others only answer a GET: the second is
+    asked where the first isn't known (404, 405), or where the key goes in a
+    header. OSError: no answer."""
+    name = dict({of: d[f] for f, of in services.SMS_NAMES},
+                format=d["service_format"], extra=d["service_extra"])
+    headers, data = _sms_login(name, d["secret"])
+    at = d["service_balance"]
+    _unchecked.tls = {"verify": False} if services.unchecked(d) else {}
+    try:
+        r = None if headers else _call("POST", at, headers,
+                                       harmless=True, **_sms_body(name, data))
+        if r is None or r.status_code in (404, 405):
+            r = _call("GET", at, headers, harmless=True, params={
+                k: json.dumps(v) if isinstance(v, bool) else str(v)
+                for k, v in data.items()})
+    except Fail as e:
+        return str(e.code) if e.code else i18n.t(CAUSES[e.cause])
+    finally:
+        _unchecked.tls = {}
+    return f"{r.status_code} {_tidy(_sms_said(r, name, d['secret']))}".strip()
 
 
 SENDERS: Dict[str, Callable[[Job], None]] = {
     "slack": _slack, "matrix": _matrix, "signal": _signal,
-    "homeassistant": _homeassistant, "bark": _bark, "mqtt": _mqtt}
-
-
-def _picture(attach: Any) -> Optional[str]:
-    for a in attach or []:
-        path = a.path if hasattr(a, "path") else str(a)
-        if path and os.path.exists(path):
-            return str(path)
-    return None
+    "homeassistant": _homeassistant, "bark": _bark, "mqtt": _mqtt,
+    "sms": _sms}
 
 
 def deliver(job: Job) -> None:
     """Sent, or Fail. A picture the service won't have (no permission for
     files, too large) never holds the text up: that goes at once."""
     send_it = SENDERS[job.kind]
-    if job.picture and job.kind == "bark":
+    if job.picture and job.kind in ("bark", "sms"):
         job = job._replace(picture=None)
     if job.picture and job.kind == "homeassistant" \
             and _ha_action(job.to) == HA_PANEL:
@@ -504,18 +675,18 @@ def deliver(job: Job) -> None:
         except Fail as e:
             if e.again:
                 raise
-            why = e
+            no = e
         job = job._replace(picture=None, body=job.body + "\n"
                            + i18n.t("srv.cmp.no_image"))
         send_it(job)
         log.warning("%s: %s (%s)", LABELS[job.kind], NO_PICTURE,
-                    _tidy(why.said) or why.cause or f"HTTP {why.code}")
+                    _tidy(no.said) or no.cause or f"HTTP {no.code}")
         return
     send_it(job)
 
 
 # A failure that is the same for every recipient: the others aren't asked
-SAME_FOR_ALL = ("number", "moved", "odd", "busy")
+SAME_FOR_ALL = ("number", "moved", "odd", "page", "busy")
 
 
 def _apart(job: Job) -> None:
@@ -529,26 +700,42 @@ def _apart(job: Job) -> None:
     record.apart = True
     asked = sent.asked if sent else {}
     fails: List[Exception] = []
+    given_up = False
     # (one that had no answer last time comes last: it can take a minute)
     for who in sorted(people(job.to), key=lambda x: asked.get(x, 0)):
         if ("to", who) in done or who in record.missed:
             continue
         asked[who] = asked.get(who, 0) + 1
         try:
-            deliver(job._replace(to=who))
+            with sending.recipient():
+                deliver(job._replace(to=who))
         except Fail as e:
             fails.append(e)
+            if record.unsure:
+                # (an SMS that may have gone out all the same)
+                if not arrived.unsure_too_often(sent, who):
+                    break
+                record.missed[who] = i18n.t(
+                    CAUSES[e.cause], i18n.ENGLISH) if e.cause else str(e.code)
+                given_up = True
+                continue
             if e.cause in SAME_FOR_ALL or not e.cause and e.code >= 500:
                 break
             if not e.again:
                 record.missed[who] = i18n.t(
                     CAUSES[e.cause], i18n.ENGLISH) if e.cause else str(e.code)
-        except requests.RequestException as e:
+        except web.RequestException as e:
             fails.append(e)
-            break
+            if not arrived.unsure_too_often(sent, who):
+                break
+            record.missed[who] = "timed out"
+            given_up = True
         else:
             done.add(("to", who))
             record.arrived = True
+    if given_up and not [x for x in people(job.to) if ("to", x)
+                              not in done and x not in record.missed]:
+        record.failures = ["never"]
     # What another attempt may put right first; else why it can't be
     for e in sorted(fails, key=lambda e: isinstance(e, Fail) and not e.again):
         raise e
@@ -556,40 +743,54 @@ def _apart(job: Job) -> None:
         raise Fail("recipient")
 
 
-@compat.sender(SCHEMA, "Pushraker")
+def _at(meta: Dict[str, Any]) -> Optional[str]:
+    kind = meta["fullpath"].strip("/")
+    if kind not in SENDERS:
+        return None
+    # (Slack and Bark have servers of their own)
+    return "" if meta["qsd"].get("at") == services.PUBLIC.get(kind) \
+        else urlsplit(meta["qsd"].get("at") or "").hostname
+
+
+@sending.sender(SCHEMA, at=_at)
 def send(body: str, title: str, notify_type: Any, attach: Any,
-         meta: Dict[str, Any], *args: Any, **kwargs: Any) -> bool:
-    q = meta.get("qsd") or {}
-    kind = (meta.get("fullpath") or "").strip("/")
+         meta: Dict[str, Any]) -> bool:
+    q = meta["qsd"]
+    kind = meta["fullpath"].strip("/")
     label = LABELS.get(kind, kind)
     try:
         buttons = [[str(x) for x in b[:2]] for b in
                    json.loads(q.get("btn") or "[]") if len(b) >= 2]
     except (ValueError, TypeError):
         buttons = []
+    try:
+        names = {str(k): str(v) for k, v in
+                 json.loads(q.get("names") or "{}").items()}
+    except (ValueError, AttributeError):
+        names = {}
     prio = q.get("prio") or "default"
-    key = q.get("key") or ""
-    if q.get("quoted") == "key":
-        key = key[1:-1]
-    job = Job(kind, q.get("at") or "", key, q.get("to") or "",
+    job = Job(kind, q.get("at") or "", q.get("key") or "", q.get("to") or "",
               q.get("who") or "", q.get("mention") or "",
               prio if prio in LEVELS else "default",
               q.get("group") or "", buttons, title or "", body or "",
-              _picture(attach))
+              sending.picture(attach), names)
+    _unchecked.tls = sending.tls(meta)
     try:
-        if kind == "signal" and len(people(job.to)) > 1:
+        if kind in ("signal", "sms") and len(people(job.to)) > 1:
             _apart(job)
         else:
             deliver(job)
         return True
-    except requests.RequestException as e:
-        log.warning("%s: %s", label, _why(e))
+    except web.RequestException as e:
+        log.warning("%s: %s", label, why(e))
     except OSError as e:
         # (MQTT: a connection of its own)
-        log.warning("%s: %s", label, _why_os(e))
+        log.warning("%s: %s", label, why(e))
     except Fail as e:
         said = _tidy(e.said)
-        if said:
+        if said and kind == "sms":
+            log.info("%s%d %s", services.SMS_SAID, e.code, said)
+        elif said:
             log.info("%s answered: %s", label, said)
         if e.cause:
             log.warning("%s: %s", label,
@@ -597,4 +798,6 @@ def send(body: str, title: str, notify_type: Any, attach: Any,
         else:
             # (short_cause reads the number)
             log.warning("%s: error=%d", label, e.code)
+    finally:
+        _unchecked.tls = {}
     return False
